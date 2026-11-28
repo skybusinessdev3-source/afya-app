@@ -14,7 +14,7 @@ from apps.core.utils import can_backdate, parse_operation_date
 from apps.finance.models import Invoice, Payment, ratio_paye
 from apps.finance.views import _creance_info
 from apps.patients.models import Patient
-from apps.reports.services import _ratio_part
+from apps.reports.services import _ratio_part, _entreprise_solidaire
 from apps.settings_app.models import LabExam
 from .models import LaboratoryRecord
 
@@ -68,11 +68,14 @@ def lab_page(request):
         if r.invoice_id:
             g['billed_par_invoice'][r.invoice_id] = (
                 g['billed_par_invoice'].get(r.invoice_id, Decimal('0')) + r.amount_usd)
-        rt = ratio_paye(r.invoice)          # parts labo/centre sur l'ENCAISSÉ
+        rt = _ratio_part(r)                # entreprise : facturé complet ; privé : encaissé
         rt_presc = _ratio_part(r)           # part prescripteur : 100% si entreprise partenaire (centre avance)
         g['prescriber_share'] += (r.prescriber_amount_usd * rt_presc).quantize(Decimal('0.01'))
         g['lab_share'] += (r.lab_team_amount_usd * rt).quantize(Decimal('0.01'))
-        g['center_share'] += (r.center_amount_usd * rt).quantize(Decimal('0.01'))
+        # Entreprise partenaire : le centre ne comptabilise sa part qu'à l'encaissement.
+        # Patient privé : la part du centre suit également le montant payé.
+        rt_centre = ratio_paye(r.invoice) if _entreprise_solidaire(r.patient) else rt
+        g['center_share'] += (r.center_amount_usd * rt_centre).quantize(Decimal('0.01'))
     groups = sorted(groups.values(), key=lambda g: (g['date'], g['patient']), reverse=True)
 
     # --- Payé / Reste par groupe via les factures liées ---

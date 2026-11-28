@@ -65,6 +65,12 @@ class HomeCareService(TimeStampedModel):
     observation = models.TextField(blank=True)
     created_by = models.ForeignKey(User, null=True, blank=True, on_delete=models.SET_NULL)
 
+    def save(self, *args, **kwargs):
+        super().save(*args, **kwargs)
+        if self.invoice_id:
+            from apps.finance.distribution import schedule_invoice_sync
+            schedule_invoice_sync(self.invoice_id)
+
     @property
     def sessions_remaining(self):
         return max(self.sessions_prescribed - self.sessions_done, 0)

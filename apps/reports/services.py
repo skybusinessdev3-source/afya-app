@@ -81,10 +81,23 @@ def _ratio_part(record):
     return ratio_paye(record.invoice)
 
 
+
+def _stored_share(record, module, role='PRESCRIBER', fallback=None):
+    """Privilégie le registre financier historisé ; fallback pour les anciennes données."""
+    from apps.finance.distribution import recorded_share
+    amount = recorded_share(module, record.pk, role)
+    if amount is not None:
+        return amount
+    return fallback() if callable(fallback) else Decimal('0')
+
 def _part_domicile(service, parts_dom):
     """Part médecin d'une prestation de soins à domicile :
     splits figés sur l'encaissé — sauf entreprise partenaire, où le centre
     avance la part complète (config actuelle, faute de paiement figé)."""
+    from apps.finance.distribution import recorded_share
+    stored = recorded_share('home_care', service.pk, 'DOCTOR')
+    if stored is not None:
+        return stored
     if (_entreprise_solidaire(getattr(service, 'patient', None))
             and service.invoice_id and service.invoice.status != 'CANCELLED'):
         from apps.home_care.models import get_active_home_care_split
@@ -118,7 +131,7 @@ def _parts_versees(d1, d2=None):
               .select_related('patient__company', 'invoice')
               .prefetch_related('invoice__payments')):
         _touch(_prescriber_display(r), 'Labo',
-               (r.prescriber_amount_usd * ratio_paye(r.invoice)).quantize(Decimal('0.01')))
+               _stored_share(r, 'laboratory', fallback=lambda: (r.prescriber_amount_usd * _ratio_part(r)).quantize(Decimal('0.01'))))
 
     for r in (MedicineRecord.objects
               .filter(prescriber_paid=True,
@@ -126,7 +139,7 @@ def _parts_versees(d1, d2=None):
               .select_related('patient__company', 'invoice')
               .prefetch_related('invoice__payments')):
         _touch(_prescriber_display(r), 'Médecine',
-               (r.prescriber_amount_usd * ratio_paye(r.invoice)).quantize(Decimal('0.01')))
+               _stored_share(r, 'medicine', fallback=lambda: (r.prescriber_amount_usd * _ratio_part(r)).quantize(Decimal('0.01'))))
 
     dom_services = list(HomeCareService.objects
                         .filter(doctor_paid=True,
@@ -235,24 +248,17 @@ def daily_report(d):
             f"{v.quantity} {v.product.name}" if v.quantity > 1 else v.product.name
             for v in achats)
 
-    def _patient_entreprise(patient):
-        company = getattr(patient, 'company', None)
-        name = (company.name.strip() if company and company.name else '')
-        return name if name and name.casefold() not in ('privée', 'privee', 'privé', 'prive') else ''
-
     def _seances_label(session):
         patient = session.patient
-        company_name = _patient_entreprise(patient)
-        # Pour les entreprises (dont LTJ), afficher la nature de chaque acte,
-        # pas seulement le nom de l'entreprise.
-        if company_name:
-            if session.motif == Session.Motif.KINE:
-                return 'Séance Kiné'
-            if session.motif == Session.Motif.OTHER and session.motif_other.strip():
-                return session.motif_other.strip()
-            return session.get_motif_display()
-        # Pas une séance de kiné : afficher le motif, jamais un compteur 1/0.
+        # Patient d'une ENTREPRISE (LTJ, GGA…) — tout sauf « Privée » :
+        # c'est l'entreprise qui paie → on affiche son NOM, pas un compteur.
+        if (patient.company_id and patient.company
+                and patient.company.name.strip().lower() not in ('privée', 'privee')):
+            return f"_{patient.company.name}_"
+        # Pas une séance de kiné (évaluation, labo, consultation…) :
+        # on affiche le MOTIF, jamais un compteur de séances « 1/0 ».
         if session.motif != Session.Motif.KINE:
+            # « Autre » → afficher la PRÉCISION saisie, pas le mot « Autre »
             if session.motif == Session.Motif.OTHER and session.motif_other.strip():
                 return f"_{session.motif_other.strip()}_"
             return f"_{session.get_motif_display()}_"
@@ -276,7 +282,15 @@ def daily_report(d):
         label = _seances_label(s)
         if label not in info['labels']:
             info['labels'].append(label)
-    # Les lignes sont construites après l'agrégation des services complémentaires.
+    for i, (pid, info) in enumerate(par_patient.items(), 1):
+        pays = [p for p in payments if p.invoice and p.invoice.patient_id == pid]
+        amounts = {'USD': sum(p.amount_original for p in pays if p.currency_original == 'USD'),
+                   'FC': sum(p.amount_original for p in pays if p.currency_original == 'FC')}
+        money = f" : {_fmt(amounts)}" if (amounts['USD'] or amounts['FC']) else ""
+        prods = _produits_label(pid)
+        detail = f" ; {prods}" if prods else ""
+        seances = ' + '.join(info['labels'])
+        patients_lines.append(f"{i}. {info['patient'].full_name} ({seances}{money}{detail})")
 
     # --- Patients des AUTRES services (labo, médecine, domicile, pharmacie) ---
     # Pas de séance au centre ce jour → ils doivent quand même apparaître au rapport.
@@ -287,28 +301,19 @@ def daily_report(d):
         if patient is None:
             return
         if patient.id in seen:
-            # Pour les patients d'entreprise, regrouper tous les actes du jour
-            # sur une seule ligne (consultation, pharmacie, labo, ostéopathie…).
-            if _patient_entreprise(patient) and patient.id in par_patient:
-                if tag not in par_patient[patient.id]['labels']:
-                    par_patient[patient.id]['labels'].append(tag)
-            elif 'Ostéopathie :' in tag and patient.id in par_patient:
-                if tag not in par_patient[patient.id]['labels']:
-                    par_patient[patient.id]['labels'].append(tag)
+            # Si le patient a aussi une séance classique ce jour, ajouter le
+            # service complémentaire à sa ligne existante au lieu de l'omettre.
+            if 'Ostéopathie :' in tag and patient.id in par_patient:
+                label = tag
+                if label not in par_patient[patient.id]['labels']:
+                    par_patient[patient.id]['labels'].append(label)
             return
         extra.setdefault(patient.id, {'patient': patient, 'tags': set()})['tags'].add(tag)
 
     for r in LaboratoryRecord.objects.filter(date=d).select_related('patient'):
         _add_extra(r.patient, 'Labo')
     for r in MedicineRecord.objects.filter(date=d).select_related('patient'):
-        if _patient_entreprise(r.patient):
-            category = r.category
-            tag = ('Consultation' if category == 'GENERAL_CONSULTATION'
-                   else 'Médecine manuelle' if category == 'MANUAL'
-                   else 'Médecine')
-        else:
-            tag = 'Médecine'
-        _add_extra(r.patient, tag)
+        _add_extra(r.patient, 'Médecine')
     for r in HomeCareService.objects.filter(date=d).select_related('patient'):
         _add_extra(r.patient, 'Domicile')
     for s in PharmacySale.objects.filter(date=d).select_related('patient'):
@@ -322,68 +327,29 @@ def daily_report(d):
         | OsteopathyProgram.objects.filter(sessions__date=d)
     ).select_related('patient__company').distinct()
     for program in programmes_osteo:
-        label = (f"Ostéopathie :"
-                 f"{program.sessions_done}/{program.sessions_prescribed}")
-        _add_extra(program.patient, label)
-
-    def _ordered_company_services(labels, patient_id):
-        labels = list(labels)
-        prods = _produits_label(patient_id)
-        # Dans le rapport journalier, les produits sont rattachés au dernier
-        # acte clinique : « Séance Kiné + Pharmacie : Navrox + Baume ».
-        # Si aucun autre acte n'est présent, la pharmacie reste autonome.
-        labels = [x for x in labels if x != 'Pharmacie']
-        # Ordre de lecture demandé pour le rapport LTJ.
-        priority = {
-            'Consultation': 0, 'Évaluation': 1, 'Evaluation': 1,
-            'Pharmacie': 2, 'Séance Kiné': 3, 'Ostéopathie': 4,
-            'Labo': 5, 'Domicile': 6, 'Médecine': 7,
-        }
-        ordered = sorted(labels, key=lambda x: (priority.get(x.split(' :', 1)[0], 8), x.casefold()))
-        if prods:
-            if ordered:
-                ordered[-1] = f"{ordered[-1]} + Pharmacie : {prods}"
-            else:
-                ordered.append(f"Pharmacie : {prods}")
-        return ordered
-
-    for pid, info in par_patient.items():
-        patient = info['patient']
-        company_name = _patient_entreprise(patient)
-        pays = [p for p in payments if p.invoice and p.invoice.patient_id == pid]
-        amounts = {'USD': sum(p.amount_original for p in pays if p.currency_original == 'USD'),
-                   'FC': sum(p.amount_original for p in pays if p.currency_original == 'FC')}
-        if company_name:
-            details = _ordered_company_services(info['labels'], pid)
-            # Un patient LTJ est présenté comme « Nom (*LTJ*: Consultation; …) ».
-            patients_lines.append(
-                f"{len(patients_lines) + 1}. {patient.full_name} (*{company_name}*: {'; '.join(details)})")
+        company = getattr(program.patient, 'company', None)
+        company_name = (company.name.strip() if company and company.name else '')
+        if company_name and company_name.casefold() not in ('privée', 'privee', 'privé', 'prive'):
+            prefix = f"*{company_name}*: "
         else:
-            money = f" : {_fmt(amounts)}" if (amounts['USD'] or amounts['FC']) else ""
-            prods = _produits_label(pid)
-            detail = f" ; {prods}" if prods else ""
-            seances = ' + '.join(info['labels'])
-            patients_lines.append(f"{len(patients_lines) + 1}. {patient.full_name} ({seances}{money}{detail})")
+            prefix = ""
+        label = (
+            f"{prefix}Ostéopathie :"
+            f"{program.sessions_done}/{program.sessions_prescribed}"
+        )
+        _add_extra(program.patient, label)
 
     i = len(patients_lines)
     for pid, info in extra.items():
         pays = [p for p in payments if p.invoice and p.invoice.patient_id == pid]
         amounts = {'USD': sum(p.amount_original for p in pays if p.currency_original == 'USD'),
                    'FC': sum(p.amount_original for p in pays if p.currency_original == 'FC')}
-        company_name = _patient_entreprise(info['patient'])
+        money = f" : {_fmt(amounts)}" if (amounts['USD'] or amounts['FC']) else ""
         prods = _produits_label(pid)
-        tags = list(info['tags'])
-        if company_name:
-            tags = _ordered_company_services(tags, pid)
-            i += 1
-            patients_lines.append(
-                f"{i}. {info['patient'].full_name} (*{company_name}*: {'; '.join(tags)})")
-        else:
-            money = f" : {_fmt(amounts)}" if (amounts['USD'] or amounts['FC']) else ""
-            detail = f" : {prods}" if prods else ""
-            i += 1
-            patients_lines.append(f"{i}. {info['patient'].full_name} "
-                                  f"({'/'.join(sorted(tags))}{money}{detail})")
+        detail = f" : {prods}" if prods else ""
+        i += 1
+        patients_lines.append(f"{i}. {info['patient'].full_name} "
+                              f"({'/'.join(sorted(info['tags']))}{money}{detail})")
 
     # --- Paiements de DETTES : facture d'un jour PRÉCÉDENT encaissée ce jour ---
     # Le patient n'a aucun acte aujourd'hui → sans ça il n'apparaîtrait pas au rapport.
@@ -1029,9 +995,10 @@ def prescribers_summary(d1, d2):
         entry[f'{kind}_count'] += 1
         # Part sur l'ENCAISSÉ (arrondie comme au rapport détaillé) — SAUF
         # patient d'entreprise partenaire : le centre avance, part sur le facturé.
-        part = ((record.prescriber_amount_usd or Decimal('0'))
-                * _ratio_part(record)).quantize(Decimal('0.01'),
-                                                rounding=ROUND_HALF_UP)
+        module = 'laboratory' if kind == 'labo' else 'medicine'
+        part = _stored_share(record, module, fallback=lambda: (
+            (record.prescriber_amount_usd or Decimal('0')) * _ratio_part(record)
+        ).quantize(Decimal('0.01'), rounding=ROUND_HALF_UP))
         entry[f'{kind}_share'] += part
         # Suivi du versement : déjà payée au prescripteur ou encore à verser
         if getattr(record, 'prescriber_paid', False):
@@ -1112,7 +1079,7 @@ def prescriber_report(key, d1, d2):
         # Entreprise partenaire : part complète même si la facture n'est pas
         # encore soldée — le centre avance (créance sur l'entreprise).
         avancee = _entreprise_solidaire(r.patient) and ratio_paye(r.invoice) < 1
-        part = (r.prescriber_amount_usd * _ratio_part(r)).quantize(Decimal('0.01'))
+        part = _stored_share(r, 'laboratory', fallback=lambda: (r.prescriber_amount_usd * _ratio_part(r)).quantize(Decimal('0.01')))
         rows.append({
             'id': r.id,
             'date': r.date, 'date_txt': _date_txt(r.date),
@@ -1141,7 +1108,7 @@ def prescriber_report(key, d1, d2):
                                     and not display_name.startswith('Dr. ')):
             display_name = name
         avancee = _entreprise_solidaire(r.patient) and ratio_paye(r.invoice) < 1
-        part = (r.prescriber_amount_usd * _ratio_part(r)).quantize(Decimal('0.01'))
+        part = _stored_share(r, 'medicine', fallback=lambda: (r.prescriber_amount_usd * _ratio_part(r)).quantize(Decimal('0.01')))
         rows.append({
             'id': r.id,
             'date': r.date, 'date_txt': _date_txt(r.date),

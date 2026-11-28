@@ -135,7 +135,9 @@ class Invoice(TimeStampedModel, CurrencyAmountMixin):
         self.cancelled_at = timezone.now()
         self.cancel_reason = reason
         self.save()
-        # → on appelera log_event() ici (traçabilité) au moment des vues/services
+        from apps.finance.distribution import schedule_invoice_sync
+        schedule_invoice_sync(self.pk)
+        # → log_event() est géré par les vues de facturation/services
 
     def __str__(self):
         return f"{self.reference} — {self.patient or 'Générique'} ({self.get_status_display()})"
@@ -193,6 +195,9 @@ class Payment(TimeStampedModel, CurrencyAmountMixin):
             if inv.amount_paid_usd == 0:
                 inv.status = Invoice.Status.OPEN
             inv.save(update_fields=['status'])
+            # Crée les écritures après que toutes les lignes de la transaction sont enregistrées.
+            from apps.finance.distribution import schedule_invoice_sync
+            schedule_invoice_sync(inv.pk)
 
     def __str__(self):
         return f"Paiement {self.amount_original} {self.currency_original} ({self.date:%d/%m/%Y})"
@@ -250,3 +255,44 @@ class Debt(TimeStampedModel):
 
     def __str__(self):
         return f"Dette {self.patient} — reste: {self.remaining_usd}$"
+
+class DistributionEntry(TimeStampedModel):
+    """Écriture historisée de répartition d'une prestation.
+
+    Une écriture entreprise est calculée sur la facture dès l'acte.
+    Une écriture privée est créée pour chaque paiement réellement encaissé.
+    Les taux et montants sont figés pour préserver l'historique.
+    """
+    class Basis(models.TextChoices):
+        INVOICE = 'INVOICE', 'Montant facturé (avance entreprise)'
+        PAYMENT = 'PAYMENT', 'Montant payé (patient privé)'
+
+    class Role(models.TextChoices):
+        PRESCRIBER = 'PRESCRIBER', 'Prescripteur'
+        LAB_TEAM = 'LAB_TEAM', 'Équipe laboratoire'
+        DOCTOR = 'DOCTOR', 'Médecin traitant'
+        CENTER = 'CENTER', 'Centre'
+
+    invoice = models.ForeignKey(Invoice, on_delete=models.PROTECT, related_name='distribution_entries')
+    payment = models.ForeignKey(Payment, null=True, blank=True, on_delete=models.PROTECT,
+                                related_name='distribution_entries')
+    module = models.CharField(max_length=40)
+    source_id = models.PositiveBigIntegerField()
+    role = models.CharField(max_length=20, choices=Role.choices)
+    beneficiary_name = models.CharField(max_length=180, blank=True)
+    basis = models.CharField(max_length=10, choices=Basis.choices)
+    base_amount_usd = models.DecimalField(max_digits=14, decimal_places=2)
+    percentage = models.DecimalField(max_digits=7, decimal_places=4)
+    amount_usd = models.DecimalField(max_digits=14, decimal_places=2)
+    is_company_advance = models.BooleanField(default=False)
+    is_active = models.BooleanField(default=True, db_index=True)
+    date = models.DateField(default=timezone.localdate)
+    idempotency_key = models.CharField(max_length=180, unique=True)
+
+    class Meta:
+        ordering = ['date', 'id']
+        indexes = [models.Index(fields=['module', 'source_id', 'role'], name='finance_dist_module_source_idx'),
+                   models.Index(fields=['date', 'beneficiary_name'], name='finance_dist_date_benef_idx')]
+
+    def __str__(self):
+        return f"{self.module} #{self.source_id} — {self.beneficiary_name}: {self.amount_usd}$"

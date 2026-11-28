@@ -1,6 +1,6 @@
 from django.contrib import admin
 
-from .models import Expense, Invoice, Payment
+from .models import Expense, Invoice, Payment, DistributionEntry
 
 
 @admin.register(Invoice)
@@ -28,3 +28,12 @@ class ExpenseAdmin(admin.ModelAdmin):
     list_filter = ('currency_original', 'date')
     search_fields = ('label', 'person_other')
     date_hierarchy = 'date'
+
+@admin.register(DistributionEntry)
+class DistributionEntryAdmin(admin.ModelAdmin):
+    list_display = ('date', 'module', 'beneficiary_name', 'role', 'basis',
+                    'base_amount_usd', 'percentage', 'amount_usd', 'is_company_advance', 'is_active')
+    list_filter = ('module', 'role', 'basis', 'is_company_advance', 'is_active', 'date')
+    search_fields = ('beneficiary_name', 'invoice__reference', 'module')
+    date_hierarchy = 'date'
+    readonly_fields = ('created_at', 'updated_at', 'idempotency_key')

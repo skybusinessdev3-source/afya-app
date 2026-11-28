@@ -60,6 +60,9 @@ class LaboratoryRecord(TimeStampedModel, CurrencyAmountMixin):
             self.lab_team_amount_usd = (remaining * lab_pct / 100).quantize(Decimal('0.01'))
             self.center_amount_usd = remaining - self.lab_team_amount_usd
         super().save(*args, **kwargs)
+        if self.invoice_id:
+            from apps.finance.distribution import schedule_invoice_sync
+            schedule_invoice_sync(self.invoice_id)
 
     class Meta:
         ordering = ['-date']
