@@ -99,11 +99,20 @@ def register_session(request):
             return JsonResponse({'success': False, 'message': err}, status=403)
 
         # --- Séance ---
+        selected_service = Service.objects.filter(pk=data.get('service_id')).first() if data.get('service_id') else None
+        motif_value = data.get('motif', 'KINE')
+        prescribed_quantity = 0 if motif_value == 'KINE' else int(data.get('prescribed_quantity') or 0)
+        if (motif_value == 'OTHER' and selected_service
+                and selected_service.name.strip().casefold() not in ('consultation', 'évaluation', 'evaluation', 'séance kiné')
+                and prescribed_quantity < 1):
+            return JsonResponse({'success': False, 'message': 'Indiquez le nombre de séances prescrites pour cette prestation.'}, status=400)
         session = Session.objects.create(
             patient=patient,
             service_id=data.get('service_id') or None,
             motif=data.get('motif', 'KINE'),
             motif_other=data.get('motif_other', ''),
+            prescribed_quantity=prescribed_quantity,
+            unit_price_usd=(selected_service.price_usd if selected_service else None),
             professional_id=data.get('professional_id') or None,
             date=op_date,
             status=Session.Status.DONE,

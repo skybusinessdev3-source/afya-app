@@ -1,0 +1,51 @@
+AFYA — MODULE OSTEOPATHIE + RAPPORT LTJ
+
+Ce correctif a été préparé à partir de l'archive Afya-app(1).zip fournie dans cette conversation.
+
+FONCTIONNALITÉS
+1. Ajout d'une catégorie « Ostéopathie » dans Médecine manuelle.
+2. Première inscription :
+   - sélection du patient ;
+   - date de début ;
+   - nombre de séances prescrites ;
+   - montant total du programme et devise.
+   - création d'une facture correspondante.
+3. Séances suivantes :
+   - recherche/sélection du patient ;
+   - affichage automatique du programme actif ;
+   - date de séance ;
+   - validation d'une séance.
+4. Contrôles :
+   - un seul programme actif par patient ;
+   - pas de séance au-delà du nombre prescrit ;
+   - pas de double séance du même programme à la même date.
+5. Rapport LTJ :
+   - kinésithérapie calculée sur les séances réalisées × 20 USD ;
+   - ostéopathie calculée sur le montant total du programme (prescription complète) ;
+   - forfait ostéopathie comptabilisé une seule fois, au mois de création ;
+   - les séances ultérieures apparaissent dans les mois où elles sont réalisées sans refacturer le forfait ;
+   - facture ostéopathie exclue de « Pharmacie & Autres » pour éviter le double comptage.
+6. Export Excel : il réutilise les données calculées par company_report, donc mêmes montants que le rapport web.
+7. Administration Django : gestion des programmes et séances d'ostéopathie.
+
+INSTALLATION LOCALE
+1. Faire un commit ou une sauvegarde de la version locale actuelle.
+2. Extraire le ZIP à la racine du projet Afya-app en conservant les chemins.
+3. Exécuter :
+   python manage.py migrate
+   python manage.py check
+   python manage.py test apps.medicine
+   python manage.py test apps.reports
+   python manage.py makemigrations --check
+4. Ouvrir Médecine manuelle, sélectionner « Ostéopathie » et tester avec un patient de test.
+
+MIGRATION
+Une migration est incluse :
+apps/medicine/migrations/0005_osteopathy_program.py
+
+IMPORTANT
+- Ne pas appliquer directement en production.
+- Tester avec un patient fictif ou de test.
+- Le programme crée une facture du montant total dû ; il n'enregistre pas un paiement encaissé automatiquement.
+- Le forfait est comptabilisé dans le rapport LTJ au mois de création du programme. Les visites ultérieures ne refacturent pas le forfait.
+- Les tests Django complets n'ont pas pu être exécutés dans l'environnement de préparation (Django n'y est pas installé). La syntaxe Python des fichiers modifiés et la syntaxe JavaScript du template ont été vérifiées.

@@ -42,6 +42,10 @@ class Session(TimeStampedModel):
                                 related_name='sessions')
     motif = models.CharField(max_length=20, choices=Motif.choices, default=Motif.KINE)
     motif_other = models.CharField(max_length=150, blank=True, verbose_name="Précision (autre)")
+    # Quantité prescrite pour une activité hors kinésithérapie.
+    # Répétée sur les enregistrements du même cycle ; le rapport retient le maximum.
+    prescribed_quantity = models.PositiveIntegerField(default=0, verbose_name="Nombre prescrit (autre prestation)")
+    unit_price_usd = models.DecimalField(max_digits=12, decimal_places=2, null=True, blank=True, verbose_name="Tarif unitaire USD figé")
     professional = models.ForeignKey(Staff, null=True, blank=True, on_delete=models.SET_NULL,
                                      related_name='sessions', verbose_name="Professionnel")
     date = models.DateField()

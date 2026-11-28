@@ -16,7 +16,7 @@ from apps.finance.views import _creance_info
 from apps.patients.models import Patient
 from apps.reports.services import _ratio_part
 from apps.settings_app.models import MedicineSplitConfig, PrescriberConfig, Staff
-from .models import MedicineRecord
+from .models import MedicineRecord, OsteopathyProgram, OsteopathySession
 
 
 def get_client_ip(request):
@@ -30,6 +30,27 @@ def _page(request, categories, title):
     records = list(MedicineRecord.objects.filter(
         category__in=categories, date__gte=month_start
     ).select_related('patient', 'patient__company', 'invoice').prefetch_related('invoice__payments').order_by('-date'))
+
+    # Les programmes d'ostéopathie sont des prestations à part entière : ils ne
+    # créent pas de MedicineRecord. Les afficher explicitement dans le tableau.
+    osteopathy_programs = []
+    if any(str(cat).startswith('MANUAL') for cat in categories):
+        from django.db.models import Q
+        osteopathy_programs = list(OsteopathyProgram.objects.filter(
+            Q(start_date__gte=month_start) | Q(sessions__date__gte=month_start),
+            is_active__in=[True, False],
+        ).select_related('patient', 'invoice').prefetch_related('sessions').distinct())
+        for program in osteopathy_programs:
+            sessions_month = [x for x in program.sessions.all() if x.date >= month_start]
+            program.display_date = (program.start_date if program.start_date >= month_start
+                                    else (sessions_month[0].date if sessions_month else program.start_date))
+            program.display_category = (f"Ostéopathie — {program.sessions_done}/"
+                                        f"{program.sessions_prescribed} séances réalisées")
+            program.display_billed = (program.invoice.amount_original
+                                      if program.invoice_id and program.start_date >= month_start
+                                      else None)
+            program.display_currency = (program.invoice.currency_original
+                                        if program.invoice_id else 'USD')
 
     # Parts centre sur l'ENCAISSÉ (prorata du paiement de la facture) ;
     # part prescripteur à 100% pour les entreprises partenaires (le centre avance).
@@ -70,10 +91,13 @@ def _page(request, categories, title):
         'medecins': medecins,
         'configs_medecins': json.dumps(configs_medecins),
         'records': records,
+        'osteopathy_programs': osteopathy_programs,
         'parts_attente_count': len(parts_attente),
         'parts_attente_total': sum((r.part_presc_paye for r in parts_attente), Decimal('0')),
         'totals': {
-            'billed': sum(r.amount_usd for r in records),
+            'billed': (sum(r.amount_usd for r in records)
+                       + sum((op.invoice.amount_usd for op in osteopathy_programs
+                              if op.invoice_id and op.start_date >= month_start), Decimal('0'))),
             'prescriber': sum((r.part_presc_paye for r in records), Decimal('0')),
             'center': sum((r.part_centre_paye for r in records), Decimal('0')),
         },
@@ -222,3 +246,99 @@ def med_prescriber_paid(request):
         })
     except (InvalidOperation, ValueError):
         return JsonResponse({'success': False, 'message': "Données invalides."}, status=400)
+
+
+@login_required
+@require_POST
+@transaction.atomic
+def osteopathy_program_create(request):
+    """Crée le programme initial d'ostéopathie et sa facture."""
+    try:
+        data = json.loads(request.body)
+        patient = Patient.objects.get(pk=data.get('patient_id'), is_active=True)
+        prescribed = int(data.get('sessions_prescribed') or 0)
+        amount = Decimal(str(data.get('total_amount') or '0'))
+        currency = data.get('currency', 'USD')
+        if prescribed <= 0 or amount <= 0 or currency not in ('USD', 'FC'):
+            return JsonResponse({'success': False, 'message': 'Indiquez un nombre de séances et un montant total valides.'}, status=400)
+        op_date, err = parse_operation_date(request.user, data.get('date'))
+        if err:
+            return JsonResponse({'success': False, 'message': err}, status=403)
+
+        # Un seul programme actif à la fois : éviter les doubles inscriptions.
+        if OsteopathyProgram.objects.filter(patient=patient, is_active=True).exists():
+            return JsonResponse({'success': False, 'message': 'Ce patient possède déjà un programme d’ostéopathie actif. Enregistrez ses séances dans le programme existant.'}, status=409)
+
+        invoice = Invoice.objects.create(
+            patient=patient,
+            label=f"Ostéopathie — programme de {prescribed} séances — {op_date:%d/%m/%Y}",
+            amount_original=amount,
+            currency_original=currency,
+            date=op_date,
+            created_by=request.user,
+        )
+        total_usd = invoice.amount_usd
+        unit_usd = (total_usd / Decimal(prescribed)).quantize(Decimal('0.01'))
+        program = OsteopathyProgram.objects.create(
+            patient=patient, start_date=op_date,
+            sessions_prescribed=prescribed, total_amount_usd=total_usd,
+            unit_price_usd=unit_usd, invoice=invoice, created_by=request.user,
+        )
+        log_event(user=request.user, action=AuditLog.Actions.CREATE,
+                  module='medicine', obj=program, ip_address=get_client_ip(request))
+        return JsonResponse({'success': True, 'message': f'Programme créé : {prescribed} séances, {total_usd:.2f} $ au total.',
+                             'program_id': program.pk, 'total_usd': str(total_usd),
+                             'unit_usd': str(unit_usd)})
+    except (Patient.DoesNotExist, KeyError):
+        return JsonResponse({'success': False, 'message': 'Patient introuvable.'}, status=404)
+    except (InvalidOperation, ValueError, TypeError):
+        return JsonResponse({'success': False, 'message': 'Données invalides.'}, status=400)
+
+
+@login_required
+@require_POST
+@transaction.atomic
+def osteopathy_session_create(request):
+    """Enregistre une séance dans le programme actif sans ressaisir prescription ni montant."""
+    try:
+        data = json.loads(request.body)
+        program = OsteopathyProgram.objects.select_for_update().get(
+            pk=data.get('program_id'), is_active=True)
+        if program.sessions_done >= program.sessions_prescribed:
+            return JsonResponse({'success': False, 'message': 'Toutes les séances prescrites ont déjà été réalisées.'}, status=409)
+        op_date, err = parse_operation_date(request.user, data.get('date'))
+        if err:
+            return JsonResponse({'success': False, 'message': err}, status=403)
+        if OsteopathySession.objects.filter(program=program, date=op_date).exists():
+            return JsonResponse({'success': False, 'message': 'Une séance est déjà enregistrée pour ce programme à cette date.'}, status=409)
+        session = OsteopathySession.objects.create(program=program, date=op_date, created_by=request.user)
+        program.sessions_done = program.sessions.count()
+        if program.sessions_done >= program.sessions_prescribed:
+            program.is_active = False
+        program.save(update_fields=['sessions_done', 'is_active', 'updated_at'])
+        log_event(user=request.user, action=AuditLog.Actions.CREATE,
+                  module='medicine', obj=session, ip_address=get_client_ip(request))
+        return JsonResponse({'success': True,
+            'message': f'Séance d’ostéopathie enregistrée. {program.sessions_done}/{program.sessions_prescribed} réalisées.',
+            'sessions_done': program.sessions_done,
+            'sessions_remaining': program.sessions_remaining})
+    except OsteopathyProgram.DoesNotExist:
+        return JsonResponse({'success': False, 'message': 'Programme actif introuvable pour ce patient.'}, status=404)
+    except (KeyError, ValueError, TypeError):
+        return JsonResponse({'success': False, 'message': 'Données invalides.'}, status=400)
+
+
+@login_required
+def osteopathy_program_status(request):
+    patient_id = request.GET.get('patient_id')
+    if not patient_id:
+        return JsonResponse({'success': False, 'message': 'Patient manquant.'}, status=400)
+    program = OsteopathyProgram.objects.filter(patient_id=patient_id, is_active=True).select_related('patient').first()
+    if not program:
+        return JsonResponse({'success': True, 'has_program': False})
+    return JsonResponse({'success': True, 'has_program': True, 'program': {
+        'id': program.pk, 'patient': program.patient.full_name,
+        'prescribed': program.sessions_prescribed, 'done': program.sessions_done,
+        'remaining': program.sessions_remaining, 'total_usd': str(program.total_amount_usd),
+        'unit_usd': str(program.unit_price_usd),
+    }})

@@ -235,17 +235,24 @@ def daily_report(d):
             f"{v.quantity} {v.product.name}" if v.quantity > 1 else v.product.name
             for v in achats)
 
+    def _patient_entreprise(patient):
+        company = getattr(patient, 'company', None)
+        name = (company.name.strip() if company and company.name else '')
+        return name if name and name.casefold() not in ('privée', 'privee', 'privé', 'prive') else ''
+
     def _seances_label(session):
         patient = session.patient
-        # Patient d'une ENTREPRISE (LTJ, GGA…) — tout sauf « Privée » :
-        # c'est l'entreprise qui paie → on affiche son NOM, pas un compteur.
-        if (patient.company_id and patient.company
-                and patient.company.name.strip().lower() not in ('privée', 'privee')):
-            return f"_{patient.company.name}_"
-        # Pas une séance de kiné (évaluation, labo, consultation…) :
-        # on affiche le MOTIF, jamais un compteur de séances « 1/0 ».
+        company_name = _patient_entreprise(patient)
+        # Pour les entreprises (dont LTJ), afficher la nature de chaque acte,
+        # pas seulement le nom de l'entreprise.
+        if company_name:
+            if session.motif == Session.Motif.KINE:
+                return 'Séance Kiné'
+            if session.motif == Session.Motif.OTHER and session.motif_other.strip():
+                return session.motif_other.strip()
+            return session.get_motif_display()
+        # Pas une séance de kiné : afficher le motif, jamais un compteur 1/0.
         if session.motif != Session.Motif.KINE:
-            # « Autre » → afficher la PRÉCISION saisie, pas le mot « Autre »
             if session.motif == Session.Motif.OTHER and session.motif_other.strip():
                 return f"_{session.motif_other.strip()}_"
             return f"_{session.get_motif_display()}_"
@@ -269,15 +276,7 @@ def daily_report(d):
         label = _seances_label(s)
         if label not in info['labels']:
             info['labels'].append(label)
-    for i, (pid, info) in enumerate(par_patient.items(), 1):
-        pays = [p for p in payments if p.invoice and p.invoice.patient_id == pid]
-        amounts = {'USD': sum(p.amount_original for p in pays if p.currency_original == 'USD'),
-                   'FC': sum(p.amount_original for p in pays if p.currency_original == 'FC')}
-        money = f" : {_fmt(amounts)}" if (amounts['USD'] or amounts['FC']) else ""
-        prods = _produits_label(pid)
-        detail = f" ; {prods}" if prods else ""
-        seances = ' + '.join(info['labels'])
-        patients_lines.append(f"{i}. {info['patient'].full_name} ({seances}{money}{detail})")
+    # Les lignes sont construites après l'agrégation des services complémentaires.
 
     # --- Patients des AUTRES services (labo, médecine, domicile, pharmacie) ---
     # Pas de séance au centre ce jour → ils doivent quand même apparaître au rapport.
@@ -285,30 +284,106 @@ def daily_report(d):
     extra = {}
 
     def _add_extra(patient, tag):
-        if patient is None or patient.id in seen:
+        if patient is None:
+            return
+        if patient.id in seen:
+            # Pour les patients d'entreprise, regrouper tous les actes du jour
+            # sur une seule ligne (consultation, pharmacie, labo, ostéopathie…).
+            if _patient_entreprise(patient) and patient.id in par_patient:
+                if tag not in par_patient[patient.id]['labels']:
+                    par_patient[patient.id]['labels'].append(tag)
+            elif 'Ostéopathie :' in tag and patient.id in par_patient:
+                if tag not in par_patient[patient.id]['labels']:
+                    par_patient[patient.id]['labels'].append(tag)
             return
         extra.setdefault(patient.id, {'patient': patient, 'tags': set()})['tags'].add(tag)
 
     for r in LaboratoryRecord.objects.filter(date=d).select_related('patient'):
         _add_extra(r.patient, 'Labo')
     for r in MedicineRecord.objects.filter(date=d).select_related('patient'):
-        _add_extra(r.patient, 'Médecine')
+        if _patient_entreprise(r.patient):
+            category = r.category
+            tag = ('Consultation' if category == 'GENERAL_CONSULTATION'
+                   else 'Médecine manuelle' if category == 'MANUAL'
+                   else 'Médecine')
+        else:
+            tag = 'Médecine'
+        _add_extra(r.patient, tag)
     for r in HomeCareService.objects.filter(date=d).select_related('patient'):
         _add_extra(r.patient, 'Domicile')
     for s in PharmacySale.objects.filter(date=d).select_related('patient'):
         _add_extra(s.patient, 'Pharmacie')
+
+    # Les programmes et séances d'ostéopathie ne sont pas des Session classiques.
+    # Afficher le suivi sous la forme « *LTJ*: Ostéopathie :1/20 ».
+    from apps.medicine.models import OsteopathyProgram, OsteopathySession
+    programmes_osteo = (
+        OsteopathyProgram.objects.filter(start_date=d)
+        | OsteopathyProgram.objects.filter(sessions__date=d)
+    ).select_related('patient__company').distinct()
+    for program in programmes_osteo:
+        label = (f"Ostéopathie :"
+                 f"{program.sessions_done}/{program.sessions_prescribed}")
+        _add_extra(program.patient, label)
+
+    def _ordered_company_services(labels, patient_id):
+        labels = list(labels)
+        prods = _produits_label(patient_id)
+        # Dans le rapport journalier, les produits sont rattachés au dernier
+        # acte clinique : « Séance Kiné + Pharmacie : Navrox + Baume ».
+        # Si aucun autre acte n'est présent, la pharmacie reste autonome.
+        labels = [x for x in labels if x != 'Pharmacie']
+        # Ordre de lecture demandé pour le rapport LTJ.
+        priority = {
+            'Consultation': 0, 'Évaluation': 1, 'Evaluation': 1,
+            'Pharmacie': 2, 'Séance Kiné': 3, 'Ostéopathie': 4,
+            'Labo': 5, 'Domicile': 6, 'Médecine': 7,
+        }
+        ordered = sorted(labels, key=lambda x: (priority.get(x.split(' :', 1)[0], 8), x.casefold()))
+        if prods:
+            if ordered:
+                ordered[-1] = f"{ordered[-1]} + Pharmacie : {prods}"
+            else:
+                ordered.append(f"Pharmacie : {prods}")
+        return ordered
+
+    for pid, info in par_patient.items():
+        patient = info['patient']
+        company_name = _patient_entreprise(patient)
+        pays = [p for p in payments if p.invoice and p.invoice.patient_id == pid]
+        amounts = {'USD': sum(p.amount_original for p in pays if p.currency_original == 'USD'),
+                   'FC': sum(p.amount_original for p in pays if p.currency_original == 'FC')}
+        if company_name:
+            details = _ordered_company_services(info['labels'], pid)
+            # Un patient LTJ est présenté comme « Nom (*LTJ*: Consultation; …) ».
+            patients_lines.append(
+                f"{len(patients_lines) + 1}. {patient.full_name} (*{company_name}*: {'; '.join(details)})")
+        else:
+            money = f" : {_fmt(amounts)}" if (amounts['USD'] or amounts['FC']) else ""
+            prods = _produits_label(pid)
+            detail = f" ; {prods}" if prods else ""
+            seances = ' + '.join(info['labels'])
+            patients_lines.append(f"{len(patients_lines) + 1}. {patient.full_name} ({seances}{money}{detail})")
 
     i = len(patients_lines)
     for pid, info in extra.items():
         pays = [p for p in payments if p.invoice and p.invoice.patient_id == pid]
         amounts = {'USD': sum(p.amount_original for p in pays if p.currency_original == 'USD'),
                    'FC': sum(p.amount_original for p in pays if p.currency_original == 'FC')}
-        money = f" : {_fmt(amounts)}" if (amounts['USD'] or amounts['FC']) else ""
+        company_name = _patient_entreprise(info['patient'])
         prods = _produits_label(pid)
-        detail = f" : {prods}" if prods else ""
-        i += 1
-        patients_lines.append(f"{i}. {info['patient'].full_name} "
-                              f"({'/'.join(sorted(info['tags']))}{money}{detail})")
+        tags = list(info['tags'])
+        if company_name:
+            tags = _ordered_company_services(tags, pid)
+            i += 1
+            patients_lines.append(
+                f"{i}. {info['patient'].full_name} (*{company_name}*: {'; '.join(tags)})")
+        else:
+            money = f" : {_fmt(amounts)}" if (amounts['USD'] or amounts['FC']) else ""
+            detail = f" : {prods}" if prods else ""
+            i += 1
+            patients_lines.append(f"{i}. {info['patient'].full_name} "
+                                  f"({'/'.join(sorted(tags))}{money}{detail})")
 
     # --- Paiements de DETTES : facture d'un jour PRÉCÉDENT encaissée ce jour ---
     # Le patient n'a aucun acte aujourd'hui → sans ça il n'apparaîtrait pas au rapport.
@@ -590,20 +665,15 @@ def whatsapp_annual(r):
 # PAS des dettes patient : ce sont des CRÉANCES sur l'entreprise, récapitulées
 # ici mensuellement (format de l'annexe LTJ).
 
-PRIX_SEANCE_DEFAUT = Decimal('20')   # tarif général d'une séance kiné
-
+PRIX_SEANCE_KINE_LTJ = Decimal('20')  # règle métier LTJ : 20 $ par séance kiné réalisée
 
 def _prix_seance(patient):
-    """Prix d'une séance pour ce patient : montant dû (centre) ÷ prescrites,
-    sinon tarif général (20 $)."""
-    fin = _factures_centre([patient.id])[patient.id]
-    if patient.sessions_prescribed > 0 and fin['due'] > 0:
-        prix = (fin['due'] / patient.sessions_prescribed).quantize(
-            Decimal('0.01'), rounding=ROUND_HALF_UP)
-        if prix > 0:
-            return prix
-    return PRIX_SEANCE_DEFAUT
+    """Tarif contractuel LTJ d'une séance de kinésithérapie.
 
+    Ne jamais déduire ce tarif des factures globales du patient : celles-ci
+    peuvent inclure consultations, évaluations ou autres prestations.
+    """
+    return PRIX_SEANCE_KINE_LTJ
 
 def company_report(company, year, month):
     """Rapport mensuel des patients d'une entreprise (créances entreprise)."""
@@ -619,15 +689,22 @@ def company_report(company, year, month):
            'prescrit': 0, 'effectue': 0,
            'restant': 0, 'cout': Decimal('0')}
 
+    from apps.medicine.models import OsteopathyProgram
+
     for p in company.patients.all():
         sessions_m = p.sessions.filter(date__year=year, date__month=month,
-                                       status='DONE').order_by('date')
+                                       status='DONE').select_related('service').order_by('date')
+        from django.db.models import Q
+        osteo_programs = list(OsteopathyProgram.objects.filter(patient=p).filter(
+            Q(start_date__year=year, start_date__month=month)
+            | Q(sessions__date__year=year, sessions__date__month=month)
+        ).distinct().select_related('invoice').prefetch_related('sessions'))
         invoices = [i for i in p.invoices
                     .filter(date__year=year, date__month=month)
                     .exclude(status=Invoice.Status.CANCELLED)
                     .prefetch_related('lab_records', 'home_care_services',
-                                      'medicine_records')]
-        if not sessions_m.exists() and not invoices:
+                                      'medicine_records', 'osteopathy_programs')]
+        if not sessions_m.exists() and not invoices and not osteo_programs:
             continue  # aucune activité ce mois → hors rapport
 
         # « Pharmacie & Autres » = facturé hors séances (pharmacie, labo,
@@ -637,43 +714,144 @@ def company_report(company, year, month):
         pharmacie = Decimal('0')
         factures_centre = []
         for inv in invoices:
+            # Le forfait d'ostéopathie est porté uniquement dans « Coût » ci-dessous,
+            # jamais dans « Pharmacie & Autres » (sinon double comptabilisation).
+            if inv.osteopathy_programs.exists():
+                continue
             if (inv.label.startswith('Pharmacie') or inv.lab_records.exists()
                     or inv.home_care_services.exists() or inv.medicine_records.exists()):
                 pharmacie += inv.amount_usd
             else:
                 factures_centre.append(inv)
 
-        # Séances kiné (compteur) VS autres passages au centre
-        # (consultation, évaluation…) — facturés à l'entreprise aussi.
+        # Kinésithérapie : coût calculé uniquement sur les séances réellement
+        # effectuées, au tarif contractuel LTJ de 20 USD.
         sessions_kine = [s for s in sessions_m if s.motif == 'KINE']
         sessions_autres = [s for s in sessions_m if s.motif != 'KINE']
-        jours_autres = {s.date for s in sessions_autres}
 
-        # Consultations/évaluations facturées : factures centre des jours où le
-        # patient est passé pour AUTRE CHOSE qu'une séance kiné.
+        # Les consultations/évaluations restent dans « Pharmacie & Autres ».
+        # Les autres services thérapeutiques (ex. ostéopathie) sont rémunérés
+        # sur la quantité prescrite × le prix catalogue, pas sur le réalisé.
         consult = Decimal('0')
         consult_details = []
+        consult_obs = []
+        evaluation_obs = []
         vues = set()
+        # Exclure explicitement les factures des services thérapeutiques hors
+        # kiné : elles ne doivent pas être réinjectées dans « Pharmacie & Autres ».
+        factures_services_hors_kine = {
+            inv.id for inv in factures_centre
+            if any(s.service_id and s.service
+                   and s.service.name.strip().casefold() not in
+                   ('consultation', 'évaluation', 'evaluation', 'séance kiné')
+                   and inv.label.casefold().startswith(s.service.name.strip().casefold())
+                   for s in sessions_autres)
+        }
+        cout_autres = Decimal('0')
+        autres_details = []
+        cout_parts = []
+        osteo_prescrit_mois = 0
+        osteo_effectue_mois = 0
+        # Ostéopathie : coût total du programme (séances prescrites × tarif),
+        # comptabilisé une seule fois au mois de création du programme.
+        for program in osteo_programs:
+            # Le forfait est comptabilisé au mois de création, jamais à nouveau
+            # dans les mois où le patient vient simplement effectuer ses séances.
+            programme_facture_ce_mois = (
+                program.start_date.year == year and program.start_date.month == month
+            )
+            montant_osteo = program.total_amount_usd if programme_facture_ce_mois else Decimal('0')
+            cout_autres += montant_osteo
+            realisees = program.sessions.filter(
+                date__year=year, date__month=month
+            ).count()
+            osteo_effectue_mois += realisees
+            if programme_facture_ce_mois:
+                osteo_prescrit_mois += program.sessions_prescribed
+            if programme_facture_ce_mois:
+                cout_parts.append(
+                    f"{_fmt_nombre(program.unit_price_usd)}x{program.sessions_prescribed}="
+                    f"{_fmt_nombre(montant_osteo)}"
+                )
+            if 'Ostéopathie' not in autres_details:
+                autres_details.append('Ostéopathie')
+        groupes_autres = {}
         for s in sessions_autres:
+            service = s.service if s.service_id else None
+            nom_service = (service.name.strip() if service else '')
+            service_norm = nom_service.casefold()
+            is_consult_eval = (s.motif in ('CONSULTATION', 'EVALUATION')
+                               or service_norm in ('consultation', 'évaluation', 'evaluation'))
+            if service and not is_consult_eval and service.price_usd is not None:
+                key = service.pk
+                g = groupes_autres.setdefault(key, {
+                    'service': service, 'prescrit': 0, 'effectue': 0, 'dates': set()})
+                g['prescrit'] = max(g['prescrit'], int(getattr(s, 'prescribed_quantity', 0) or 0))
+                g['tarif'] = Decimal(getattr(s, 'unit_price_usd', None) or service.price_usd or 0)
+                g['effectue'] += 1
+                g['dates'].add(s.date)
+                continue
+
+            # Factures de consultation/évaluation du même jour.
             for inv in factures_centre:
-                if inv.date == s.date and inv.id not in vues:
+                if (inv.date == s.date and inv.id not in vues
+                        and inv.id not in factures_services_hors_kine):
                     vues.add(inv.id)
                     consult += inv.amount_usd
                     motif = (s.motif_other.strip()
                              if s.motif == 'OTHER' and s.motif_other.strip()
-                             else s.get_motif_display())
+                             else (nom_service or s.get_motif_display()))
                     consult_details.append(
                         f"{motif} {_fmt_nombre(inv.amount_usd)}$ le {s.date:%d/%m}")
+                    motif_norm = motif.strip().casefold()
+                    if 'consult' in motif_norm:
+                        if 'Consultation' not in consult_obs:
+                            consult_obs.append('Consultation')
+                    elif 'évalu' in motif_norm or 'evalu' in motif_norm:
+                        if 'Évaluation' not in evaluation_obs:
+                            evaluation_obs.append('Évaluation')
+                    elif motif and motif not in consult_obs and motif not in evaluation_obs:
+                        consult_obs.append(motif)
 
-        # « Pharmacie & Autres » englobe AUSSI les consultations/évaluations :
-        # pas de colonne séparée — le détail jour par jour part en observation.
+        for g in groupes_autres.values():
+            qte = g['prescrit']
+            tarif = g.get('tarif', Decimal(g['service'].price_usd or 0))
+            montant = (tarif * qte).quantize(Decimal('0.01'))
+            cout_autres += montant
+            if qte > 0:
+                cout_parts.append(f"{_fmt_nombre(tarif)}x{qte}={_fmt_nombre(montant)}")
+                dates_txt = ', '.join(d.strftime('%d/%m') for d in sorted(g['dates']))
+                autres_details.append(
+                    f"{g['service'].name} : {qte} × {_fmt_nombre(tarif)}$ = {_fmt_nombre(montant)}$"
+                    + (f" (actes réalisés : {g['effectue']})" if g['effectue'] else '')
+                    + (f" — {dates_txt}" if dates_txt else ''))
+
+        # Les consultations/évaluations sont les seules prestations de centre
+        # ajoutées à « Pharmacie & Autres ». L'ostéopathie et autres services
+        # thérapeutiques apparaissent uniquement dans « Coût ».
         pharmacie += consult
 
         effectue = len(sessions_kine)
         prescrit = p.sessions_prescribed
         restant = max(prescrit - effectue, 0)
         prix = _prix_seance(p)
-        cout = (prix * effectue).quantize(Decimal('0.01'))
+        cout_kine = (prix * effectue).quantize(Decimal('0.01'))
+        cout = cout_kine + cout_autres
+        # Pour un patient sans kiné mais avec une autre prestation prescrite,
+        # afficher la quantité de cette prestation dans « Prescrit » ; les
+        # colonnes Effectué/Restant restent non applicables.
+        has_kine = bool(sessions_kine) or prescrit > 0
+        prescrit_autres = (
+            sum(g['prescrit'] for g in groupes_autres.values())
+            + osteo_prescrit_mois
+        )
+        effectue_autres = (
+            sum(g['effectue'] for g in groupes_autres.values())
+            + osteo_effectue_mois
+        )
+        prescrit_affiche = prescrit + prescrit_autres
+        effectue_affiche = effectue + effectue_autres
+        restant_affiche = max(prescrit_affiche - effectue_affiche, 0)
 
         # Colonne Date : plage des séances du mois (« 01-30/07/2026 »)
         if sessions_m.exists():
@@ -682,12 +860,14 @@ def company_report(company, year, month):
                         else f"{d1:%d}-{d2:%d/%m/%Y}")
         elif invoices:
             date_txt = f"{min(i.date for i in invoices):%d/%m/%Y}"
+        elif osteo_programs:
+            date_txt = f"{min(x.start_date for x in osteo_programs):%d/%m/%Y}"
         else:
             date_txt = '—'
 
-        obs = []
-        if prescrit or effectue:
-            obs.append("Séances en cours" if restant > 0 else "Séances terminées")
+        # Ordre et libellés conformes à l'annexe Excel LTJ :
+        # Consultation, Pharmacie, Kiné, autres actes (Labo, Évaluation, etc.).
+        obs = list(consult_obs)
 
         a_pharmacie = False
         a_labo = False
@@ -695,30 +875,35 @@ def company_report(company, year, month):
         for inv in invoices:
             if inv.label.startswith('Pharmacie'):
                 a_pharmacie = True
-
             if inv.lab_records.exists():
                 a_labo = True
 
         if a_pharmacie:
             obs.append("Pharmacie")
 
+        if prescrit or effectue:
+            obs.append("Séances en cours" if restant > 0 else "Séances terminées")
+
         if a_labo:
             obs.append("Labo")
 
-        # Détail des consultations/évaluations facturées (« Évaluation 10$ le 02/11 »)
-        obs.extend(consult_details)
+        obs.extend(evaluation_obs)
+        obs.extend(autres_details)
+
+        cout_parts.insert(0, f"{_fmt_nombre(prix)}x{effectue}={_fmt_nombre(cout_kine)}") if effectue or prescrit > 0 else None
+        cout_txt = ' + '.join(cout_parts) if cout_parts else '0x0=0'
 
         rows.append({
             'patient': p, 'pharmacie': pharmacie,
-            'prescrit': prescrit,
-            'effectue': effectue, 'restant': restant, 'prix': prix,
-            'cout': cout, 'cout_txt': f"{_fmt_nombre(prix)}x{effectue}={_fmt_nombre(cout)}",
+            'prescrit': prescrit_affiche,
+            'effectue': effectue_affiche, 'restant': restant_affiche, 'prix': prix,
+            'cout': cout, 'cout_txt': cout_txt,
             'date_txt': date_txt, 'observation': ' + '.join(obs),
         })
         tot['pharmacie'] += pharmacie
-        tot['prescrit'] += prescrit
-        tot['effectue'] += effectue
-        tot['restant'] += restant
+        tot['prescrit'] += (prescrit_affiche if isinstance(prescrit_affiche, int) else 0)
+        tot['effectue'] += effectue_affiche
+        tot['restant'] += restant_affiche
         tot['cout'] += cout
 
     return {

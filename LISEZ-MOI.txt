@@ -1,0 +1,22 @@
+CORRECTIF - ERREUR 500 LORS DE L'AJOUT D'UN SERVICE
+
+Fichier remplacé :
+apps/settings_app/views.py
+
+Ce correctif :
+- vérifie les doublons de noms de service sans tenir compte de la casse ;
+- renvoie un message explicite au lieu d'une erreur HTTP 500 ;
+- signale les services existants mais désactivés ;
+- protège l'insertion contre une création concurrente ;
+- valide les montants avant l'enregistrement.
+
+Installation :
+1. Sauvegarder apps/settings_app/views.py.
+2. Extraire le ZIP à la racine du projet Afya-app et accepter le remplacement.
+3. Redémarrer Django.
+4. Réessayer d'ajouter le service.
+
+Aucune migration n'est requise.
+Si le service existe déjà, utiliser sa ligne dans Configuration > Services :
+- bouton crayon pour modifier son prix ;
+- bouton Activer si le service est désactivé.

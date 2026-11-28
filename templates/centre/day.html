@@ -220,6 +220,12 @@ function showPatient(p) {
                 <option value="">— Service / tarif —</option>
                 {% for s in services %}<option value="{{ s.id }}">{{ s.name }} ({{ s.price_usd }}$)</option>{% endfor %}
             </select>
+            <div id="f-prescribed-wrap" class="hidden">
+                <label for="f-prescribed" class="block text-xs text-gray-400 mb-1">Nombre de séances prescrites pour cette autre prestation</label>
+                <input id="f-prescribed" type="number" min="1" step="1" placeholder="Ex. 30 séances prescrites"
+                       class="w-full px-3 py-2.5 rounded-xl border border-gray-300 dark:border-gray-700 bg-white dark:bg-gray-800 text-sm">
+                <p class="text-[11px] text-gray-400 mt-1">Le rapport entreprise calculera le nombre prescrit × le tarif du service, même si toutes les séances ne sont pas encore réalisées.</p>
+            </div>
             <select id="f-professional" class="w-full px-3 py-2.5 rounded-xl border border-gray-300 dark:border-gray-700 bg-white dark:bg-gray-800 text-sm">
                 <option value="">— Professionnel —</option>
                 {% for st in staff_list %}<option value="{{ st.id }}">{{ st }}</option>{% endfor %}
@@ -257,9 +263,18 @@ function showPatient(p) {
     lucide.createIcons();
     detail.scrollIntoView({behavior: 'smooth', block: 'nearest'});
 
+    const updatePrescribedField = () => {
+        const motif = document.getElementById('f-motif').value;
+        const serviceSelect = document.getElementById('f-service');
+        const serviceName = serviceSelect.options[serviceSelect.selectedIndex]?.text || '';
+        const isKine = motif === 'KINE' || /séance kiné/i.test(serviceName);
+        document.getElementById('f-prescribed-wrap').classList.toggle('hidden', isKine || !serviceSelect.value);
+    };
     document.getElementById('f-motif').addEventListener('change', (e) => {
         document.getElementById('f-motif-other').classList.toggle('hidden', e.target.value !== 'OTHER');
+        updatePrescribedField();
     });
+    document.getElementById('f-service').addEventListener('change', updatePrescribedField);
     document.getElementById('f-currency').addEventListener('change', (e) => {
         const c2 = document.getElementById('f-currency2');
         if (c2) c2.value = e.target.value === 'USD' ? 'FC' : 'USD';
@@ -292,6 +307,7 @@ async function submitSession(btn) {
         motif: document.getElementById('f-motif').value,
         motif_other: document.getElementById('f-motif-other').value,
         service_id: document.getElementById('f-service').value,
+        prescribed_quantity: document.getElementById('f-prescribed')?.value || '0',
         professional_id: document.getElementById('f-professional').value,
         amount_paid: document.getElementById('f-amount').value || '0',
         currency: document.getElementById('f-currency').value,

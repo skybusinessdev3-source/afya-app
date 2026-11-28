@@ -1,0 +1,200 @@
+{% extends 'base.html' %}
+{% block page_title %}Détails du mois{% endblock %}
+
+{% block content %}
+<div class="max-w-5xl mx-auto space-y-4">
+
+    <!-- ===== Filtres ===== -->
+    <div class="bg-white dark:bg-gray-900 rounded-2xl p-4 border border-gray-200 dark:border-gray-800 animate-fade-up">
+        <form method="get" class="flex flex-wrap items-end gap-3">
+            <div>
+                <label class="block text-xs font-semibold text-gray-400 mb-1">Mois</label>
+                <input type="month" name="periode" value="{{ periode }}"
+                       class="px-3 py-2.5 rounded-xl border border-gray-300 dark:border-gray-700 bg-white dark:bg-gray-800 text-sm font-semibold outline-none focus:ring-2 focus:ring-brand-500">
+            </div>
+            <button type="submit"
+                    class="px-6 py-2.5 rounded-xl bg-brand-600 hover:bg-brand-700 text-white font-bold text-sm active:scale-[.98] transition">
+                Générer
+            </button>
+            <div class="flex-1 min-w-[220px]">
+                <label class="block text-xs font-semibold text-gray-400 mb-1">Rechercher (patient, motif, produit…)</label>
+                <div class="relative">
+                    <i data-lucide="search" class="w-4 h-4 absolute left-3 top-1/2 -translate-y-1/2 text-gray-400"></i>
+                    <input id="search" type="search" placeholder="Ex. Kabongo Annie…" oninput="filtrer()"
+                           class="w-full pl-9 pr-3 py-2.5 rounded-xl border border-gray-300 dark:border-gray-700 bg-white dark:bg-gray-800 text-sm outline-none focus:ring-2 focus:ring-brand-500">
+                </div>
+            </div>
+        </form>
+    </div>
+
+    <!-- ===== État vide animé ===== -->
+    <div id="aucun-resultat" class="hidden flex-col items-center justify-center py-14 text-center">
+        <div class="relative w-24 h-24 mb-5">
+            <span class="absolute inset-0 rounded-full bg-brand-500/15 animate-ping-slow"></span>
+            <span class="absolute inset-2 rounded-full bg-brand-500/10 animate-ping-slow" style="animation-delay:.6s"></span>
+            <div class="relative w-24 h-24 rounded-full bg-gray-100 dark:bg-gray-800 border border-gray-200 dark:border-gray-700 flex items-center justify-center animate-float">
+                <i data-lucide="search-x" class="w-10 h-10 text-gray-400"></i>
+            </div>
+        </div>
+        <p class="font-bold text-lg">Aucun résultat</p>
+        <p class="text-sm text-gray-400 mt-1">
+            Aucun patient ni mouvement ne correspond à
+            « <span id="q-affiche" class="font-semibold text-gray-600 dark:text-gray-300"></span> »
+            en {{ report.label }}.
+        </p>
+    </div>
+
+    <!-- ===== Une carte par jour ===== -->
+    {% for j in report.jours %}
+    <div class="jour-card bg-white dark:bg-gray-900 rounded-2xl border border-gray-200 dark:border-gray-800 animate-fade-up overflow-hidden"
+         data-jour data-date="{{ j.label }}">
+        <div class="px-4 py-3 border-b border-gray-200 dark:border-gray-800 flex flex-wrap items-center justify-between gap-2 bg-gray-50 dark:bg-gray-800/50">
+            <h3 class="font-bold flex items-center gap-2">
+                <i data-lucide="calendar-days" class="w-4 h-4 text-brand-600"></i> {{ j.label }}
+            </h3>
+            <span class="text-xs text-gray-400 font-medium">
+                {{ j.patients_count }} patient(s) · {{ j.sessions_count }} séance(s)
+            </span>
+        </div>
+
+        <div class="p-4 grid md:grid-cols-2 gap-5">
+            <!-- Patients et mouvements -->
+            <div>
+                <h4 class="text-xs font-bold text-gray-400 uppercase tracking-wide mb-2">Liste des patients et mouvements</h4>
+                <ul class="space-y-1.5 text-sm">
+                    {% for ligne in j.patients_lines %}
+                    <li class="ligne-patient leading-relaxed">{{ ligne }}</li>
+                    {% empty %}
+                    <li class="ligne-patient text-gray-400">—</li>
+                    {% endfor %}
+                </ul>
+            </div>
+
+            <!-- Ventilation + dépenses + solde -->
+            <div class="space-y-3 text-sm">
+                <div>
+                    <h4 class="text-xs font-bold text-gray-400 uppercase tracking-wide mb-2">Ventilation des recettes</h4>
+                    <div class="space-y-1">
+                        <div class="flex justify-between"><span class="text-gray-400">Centre (séances/consultations)</span><b>{{ j.centre }}</b></div>
+                        <div class="flex justify-between"><span class="text-gray-400">Médecine générale</span><b>{{ j.med_gen }}</b></div>
+                        <div class="flex justify-between"><span class="text-gray-400">Médecine manuelle</span><b>{{ j.med_man }}</b></div>
+                        <div class="flex justify-between"><span class="text-gray-400">Pharmacie</span><b>{{ j.pharmacy }}</b></div>
+                        <div class="flex justify-between"><span class="text-gray-400">Laboratoire</span><b>{{ j.laboratory }}</b></div>
+                        <div class="flex justify-between"><span class="text-gray-400">Soins à domicile</span><b>{{ j.home_care }}</b></div>
+                        <div class="flex justify-between pt-1.5 border-t border-gray-200 dark:border-gray-800">
+                            <span class="font-semibold">Total perçus</span>
+                            <b class="text-brand-600 dark:text-brand-400">{{ j.total_percus }}</b>
+                        </div>
+                    </div>
+                </div>
+                <div>
+                    <h4 class="text-xs font-bold text-gray-400 uppercase tracking-wide mb-2">Dépenses du jour</h4>
+                    <div class="space-y-1">
+                        {% for e in j.expense_lines %}
+                        <div class="text-red-500">{{ e }}</div>
+                        {% empty %}
+                        <div class="text-gray-400">—</div>
+                        {% endfor %}
+                        <div class="flex justify-between pt-1.5 border-t border-gray-200 dark:border-gray-800">
+                            <span class="text-gray-400">Total dépenses</span><b class="text-red-500">{{ j.total_depenses }}</b>
+                        </div>
+                    </div>
+                </div>
+                <div class="flex justify-between pt-2 border-t-2 border-gray-300 dark:border-gray-700">
+                    <span class="font-bold">Solde / reste en main</span>
+                    <b class="text-brand-600 dark:text-brand-400">{{ j.solde }}</b>
+                </div>
+            </div>
+        </div>
+    </div>
+    {% empty %}
+    <div class="bg-white dark:bg-gray-900 rounded-2xl border border-gray-200 dark:border-gray-800 p-8 text-center text-gray-400">
+        Aucune activité enregistrée en {{ report.label }}.
+    </div>
+    {% endfor %}
+
+    <!-- ===== Totaux du mois ===== -->
+    {% if report.jours %}
+    <div id="carte-totaux" class="bg-white dark:bg-gray-900 rounded-2xl border-2 border-brand-500/50 animate-fade-up overflow-hidden">
+        <div class="px-4 py-3 border-b border-gray-200 dark:border-gray-800 bg-brand-50 dark:bg-brand-950/40">
+            <h3 class="font-bold flex items-center gap-2 text-brand-700 dark:text-brand-400">
+                <i data-lucide="calculator" class="w-5 h-5"></i> Totaux de {{ report.label }}
+            </h3>
+        </div>
+        <div class="p-4 grid sm:grid-cols-2 gap-x-8 gap-y-1.5 text-sm">
+            <div class="flex justify-between"><span class="text-gray-400">Centre (séances/consultations)</span><b>{{ report.totaux.centre }}</b></div>
+            <div class="flex justify-between"><span class="text-gray-400">Médecine générale</span><b>{{ report.totaux.med_gen }}</b></div>
+            <div class="flex justify-between"><span class="text-gray-400">Médecine manuelle</span><b>{{ report.totaux.med_man }}</b></div>
+            <div class="flex justify-between"><span class="text-gray-400">Pharmacie</span><b>{{ report.totaux.pharmacie }}</b></div>
+            <div class="flex justify-between"><span class="text-gray-400">Laboratoire</span><b>{{ report.totaux.laboratoire }}</b></div>
+            <div class="flex justify-between"><span class="text-gray-400">Soins à domicile</span><b>{{ report.totaux.domicile }}</b></div>
+        </div>
+        <div class="px-4 py-3 border-t border-gray-200 dark:border-gray-800 grid sm:grid-cols-3 gap-2 text-sm">
+            <div class="flex justify-between sm:flex-col sm:gap-0.5">
+                <span class="text-gray-400 text-xs font-semibold uppercase">Total perçus</span>
+                <b class="text-brand-600 dark:text-brand-400 text-base">{{ report.totaux.total_percus }}</b>
+            </div>
+            <div class="flex justify-between sm:flex-col sm:gap-0.5">
+                <span class="text-gray-400 text-xs font-semibold uppercase">Total dépenses</span>
+                <b class="text-red-500 text-base">{{ report.totaux.total_depenses }}</b>
+            </div>
+            <div class="flex justify-between sm:flex-col sm:gap-0.5">
+                <span class="text-gray-400 text-xs font-semibold uppercase">Solde général</span>
+                <b class="text-base">{{ report.totaux.solde }}</b>
+            </div>
+        </div>
+    </div>
+    {% endif %}
+</div>
+{% endblock %}
+
+{% block extra_js %}
+<style>
+@keyframes ping-slow {
+    0% { transform: scale(1); opacity: .5; }
+    80%, 100% { transform: scale(1.7); opacity: 0; }
+}
+.animate-ping-slow { animation: ping-slow 2.2s cubic-bezier(0, 0, .2, 1) infinite; }
+@keyframes float {
+    0%, 100% { transform: translateY(0); }
+    50% { transform: translateY(-6px); }
+}
+.animate-float { animation: float 3s ease-in-out infinite; }
+mark { background: rgb(252 211 77); color: inherit; border-radius: .25rem; padding: 0 .125rem; }
+.dark mark { background: rgb(245 158 11 / .55); }
+</style>
+<script>
+function surligne(html, q) {
+    const esc = q.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    return html.replace(new RegExp('(' + esc + ')', 'gi'), '<mark>$1</mark>');
+}
+
+function filtrer() {
+    const q = document.getElementById('search').value.trim().toLowerCase();
+    let joursVisibles = 0;
+    document.querySelectorAll('[data-jour]').forEach(card => {
+        let lignesVisibles = 0;
+        const dateMatch = q && (card.dataset.date || '').toLowerCase().includes(q);
+        card.querySelectorAll('.ligne-patient').forEach(li => {
+            if (li.dataset.orig === undefined) li.dataset.orig = li.innerHTML;
+            const orig = li.dataset.orig;
+            const show = !q || dateMatch || li.textContent.toLowerCase().includes(q);
+            li.style.display = show ? '' : 'none';
+            if (show) {
+                lignesVisibles++;
+                li.innerHTML = (q && !dateMatch) ? surligne(orig, q) : orig;
+            }
+        });
+        const cardVisible = !q || lignesVisibles > 0;
+        card.style.display = cardVisible ? '' : 'none';
+        if (cardVisible) joursVisibles++;
+    });
+    const total = document.querySelectorAll('[data-jour]').length;
+    const vide = document.getElementById('aucun-resultat');
+    const montrerVide = q && joursVisibles === 0 && total > 0;
+    vide.classList.toggle('hidden', !montrerVide);
+    vide.classList.toggle('flex', montrerVide);
+    document.getElementById('q-affiche').textContent = document.getElementById('search').value.trim();
+}
+</script>
+{% endblock %}

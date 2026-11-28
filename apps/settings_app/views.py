@@ -356,23 +356,57 @@ def exam_update(request, pk):
 @require_POST
 @transaction.atomic
 def service_create(request):
+    from django.db import IntegrityError
     from apps.centre.models import Service
     try:
         data = json.loads(request.body)
-        name = data.get('name', '').strip()
+        name = str(data.get('name', '')).strip()
         if not name:
-            return JsonResponse({'success': False, 'message': 'Nom obligatoire.'}, status=400)
-        s, created = Service.objects.get_or_create(
-            name__iexact=name,
-            defaults={'price_usd': Decimal(str(data['price_usd'])),
-                      'price_fc': Decimal(str(data['price_fc']))})
-        if created:
-            log_event(user=request.user, action=AuditLog.Actions.CREATE,
-                      module='settings_app', obj=s, ip_address=get_client_ip(request))
-        return JsonResponse({'success': True, 'message': f'Service « {s.name} » enregistré.'})
-    except (InvalidOperation, ValueError):
-        return JsonResponse({'success': False, 'message': 'Prix invalides.'}, status=400)
+            return JsonResponse({'success': False, 'message': 'Nom du service obligatoire.'}, status=400)
 
+        price_usd = Decimal(str(data.get('price_usd', '')).replace(',', '.'))
+        price_fc = Decimal(str(data.get('price_fc', '')).replace(',', '.'))
+        if price_usd < 0 or price_fc < 0:
+            return JsonResponse({'success': False, 'message': 'Les prix ne peuvent pas être négatifs.'}, status=400)
+
+        # Détecter aussi les doublons dont seule la casse ou les espaces diffèrent.
+        existing = Service.objects.filter(name__iexact=name).first()
+        if existing:
+            state = 'désactivé' if not existing.is_active else 'déjà enregistré'
+            return JsonResponse({
+                'success': False,
+                'duplicate': True,
+                'service_id': existing.pk,
+                'message': f'Le service « {existing.name} » est {state}. '
+                           'Utilisez le bouton de modification ou réactivez-le au lieu de le créer une seconde fois.'
+            }, status=409)
+
+        try:
+            # Savepoint interne : en cas de création concurrente, l'IntegrityError
+            # ne laisse pas la transaction atomique externe dans un état cassé.
+            with transaction.atomic():
+                s = Service.objects.create(
+                    name=name,
+                    price_usd=price_usd,
+                    price_fc=price_fc
+                )
+        except IntegrityError:
+            existing = Service.objects.filter(name__iexact=name).first()
+            if existing:
+                return JsonResponse({
+                    'success': False,
+                    'duplicate': True,
+                    'service_id': existing.pk,
+                    'message': f'Le service « {existing.name} » vient d’être créé ou existe déjà. '
+                               'Actualisez la page puis modifiez le service existant.'
+                }, status=409)
+            raise
+
+        log_event(user=request.user, action=AuditLog.Actions.CREATE,
+                  module='settings_app', obj=s, ip_address=get_client_ip(request))
+        return JsonResponse({'success': True, 'message': f'Service « {s.name} » enregistré.'})
+    except (InvalidOperation, ValueError, TypeError):
+        return JsonResponse({'success': False, 'message': 'Prix invalides. Vérifiez les montants USD et FC.'}, status=400)
 
 @login_required
 @require_POST

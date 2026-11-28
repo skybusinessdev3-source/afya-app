@@ -566,48 +566,65 @@ async function submitServiceEdit(btn) {
     btn.disabled = false;
 }
 
-/* ================= CONVERSION AUTO $ ↔ FC ================= */
-const EX_RATE = Number(document.getElementById('ex-rate')?.value || 0);
-const validRate = Number.isFinite(EX_RATE) && EX_RATE > 0;
-const toNumber = value => {
-    if (value === '' || value === null || value === undefined) return null;
-    const number = Number(value);
-    return Number.isFinite(number) && number >= 0 ? number : null;
-};
-const syncCurrencyFields = (source, target, direction) => {
-    if (!source || !target) return;
-    const value = toNumber(source.value);
-    if (value === null || source.value.trim() === '' || !validRate) {
-        target.value = '';
+/* ================= CONVERSION AUTO $ ↔ FC =================
+   Un seul taux de référence, injecté par Django dans les champs cachés.
+   La conversion est bidirectionnelle et efface le champ lié si la saisie est effacée.
+*/
+const EX_RATE = Number(
+    document.getElementById('sv-rate')?.value ||
+    document.getElementById('ex-rate')?.value ||
+    0
+);
+
+function bindCurrencyPair(usdInput, fcInput, rate = EX_RATE) {
+    if (!usdInput || !fcInput) return;
+
+    const validRate = Number.isFinite(rate) && rate > 0;
+    if (!validRate) {
+        console.error('Conversion USD/FC impossible : taux de change absent ou invalide.', rate);
         return;
     }
-    target.value = direction === 'usd-to-fc'
-        ? String(Math.round(value * EX_RATE))
-        : (value / EX_RATE).toFixed(2);
-};
 
-// Prix des examens : chaque paire est synchronisée dans les deux sens.
+    usdInput.addEventListener('input', () => {
+        const raw = usdInput.value.trim();
+        if (raw === '') {
+            fcInput.value = '';
+            return;
+        }
+        const usd = Number(raw);
+        if (!Number.isFinite(usd) || usd < 0) return;
+        fcInput.value = String(Math.round((usd * rate) + Number.EPSILON));
+    });
+
+    fcInput.addEventListener('input', () => {
+        const raw = fcInput.value.trim();
+        if (raw === '') {
+            usdInput.value = '';
+            return;
+        }
+        const fc = Number(raw);
+        if (!Number.isFinite(fc) || fc < 0) return;
+        usdInput.value = (fc / rate).toFixed(2);
+    });
+}
+
+// Conversion des examens existants
 document.querySelectorAll('input[id^="exu-"]').forEach(usdInput => {
-    const suffix = usdInput.id.slice(4);
-    const fcInput = document.getElementById(`exf-${suffix}`);
-    usdInput.addEventListener('input', () => syncCurrencyFields(usdInput, fcInput, 'usd-to-fc'));
-});
-document.querySelectorAll('input[id^="exf-"]').forEach(fcInput => {
-    const suffix = fcInput.id.slice(4);
-    const usdInput = document.getElementById(`exu-${suffix}`);
-    fcInput.addEventListener('input', () => syncCurrencyFields(fcInput, usdInput, 'fc-to-usd'));
+    const id = usdInput.id.substring(4);
+    bindCurrencyPair(usdInput, document.getElementById(`exf-${id}`));
 });
 
-// Ajout et modification d'un service.
-const svUsd = document.getElementById('sv-usd');
-const svFc = document.getElementById('sv-fc');
-svUsd?.addEventListener('input', () => syncCurrencyFields(svUsd, svFc, 'usd-to-fc'));
-svFc?.addEventListener('input', () => syncCurrencyFields(svFc, svUsd, 'fc-to-usd'));
+// Ajout d'un service
+bindCurrencyPair(
+    document.getElementById('sv-usd'),
+    document.getElementById('sv-fc')
+);
 
-const smUsd = document.getElementById('sm-usd');
-const smFc = document.getElementById('sm-fc');
-smUsd?.addEventListener('input', () => syncCurrencyFields(smUsd, smFc, 'usd-to-fc'));
-smFc?.addEventListener('input', () => syncCurrencyFields(smFc, smUsd, 'fc-to-usd'));
+// Modification d'un service
+bindCurrencyPair(
+    document.getElementById('sm-usd'),
+    document.getElementById('sm-fc')
+);
 
 /* ================= CODES D'INVITATION ================= */
 async function generateCode(btn) {

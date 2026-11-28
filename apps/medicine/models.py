@@ -77,3 +77,50 @@ class MedicineRecord(TimeStampedModel, CurrencyAmountMixin):
 
     def __str__(self):
         return f"{self.get_category_display()} — {self.patient} ({self.date:%d/%m/%Y})"
+
+class OsteopathyProgram(TimeStampedModel):
+    """Programme d'ostéopathie prépayé : prescription et tarif figés à l'inscription."""
+    patient = models.ForeignKey(Patient, on_delete=models.PROTECT, related_name='osteopathy_programs')
+    start_date = models.DateField(default=timezone.localdate)
+    sessions_prescribed = models.PositiveIntegerField()
+    sessions_done = models.PositiveIntegerField(default=0)
+    total_amount_usd = models.DecimalField(max_digits=12, decimal_places=2)
+    unit_price_usd = models.DecimalField(max_digits=12, decimal_places=2)
+    invoice = models.ForeignKey(Invoice, null=True, blank=True, on_delete=models.SET_NULL,
+                                related_name='osteopathy_programs')
+    is_active = models.BooleanField(default=True)
+    created_by = models.ForeignKey(User, null=True, blank=True, on_delete=models.SET_NULL)
+
+    class Meta:
+        ordering = ['-start_date', '-pk']
+        constraints = [
+            models.CheckConstraint(condition=models.Q(sessions_prescribed__gt=0),
+                                   name='osteopathy_prescribed_gt_zero'),
+            models.CheckConstraint(condition=models.Q(total_amount_usd__gt=0),
+                                   name='osteopathy_total_gt_zero'),
+        ]
+
+    @property
+    def sessions_remaining(self):
+        return max(self.sessions_prescribed - self.sessions_done, 0)
+
+    def __str__(self):
+        return f"Ostéopathie — {self.patient} ({self.start_date:%d/%m/%Y})"
+
+
+class OsteopathySession(TimeStampedModel):
+    """Séance individuelle réalisée dans un programme d'ostéopathie."""
+    program = models.ForeignKey(OsteopathyProgram, on_delete=models.PROTECT,
+                                related_name='sessions')
+    date = models.DateField(default=timezone.localdate)
+    created_by = models.ForeignKey(User, null=True, blank=True, on_delete=models.SET_NULL)
+
+    class Meta:
+        ordering = ['date', 'pk']
+        constraints = [
+            models.UniqueConstraint(fields=['program', 'date'],
+                                    name='unique_osteopathy_program_session_date')
+        ]
+
+    def __str__(self):
+        return f"{self.program.patient} — Ostéopathie ({self.date:%d/%m/%Y})"

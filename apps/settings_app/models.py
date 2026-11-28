@@ -111,7 +111,7 @@ class ExchangeRate(TimeStampedModel):
             currency_to=currency_to,
             is_active=True,
             effective_from__lte=models.functions.Now(),
-        ).first()
+        ).order_by('-effective_from', '-pk').first()
         return rate.rate if rate else None
 
 
