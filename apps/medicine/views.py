@@ -31,26 +31,34 @@ def _page(request, categories, title):
         category__in=categories, date__gte=month_start
     ).select_related('patient', 'patient__company', 'invoice').prefetch_related('invoice__payments').order_by('-date'))
 
-    # Les programmes d'ostéopathie sont des prestations à part entière : ils ne
-    # créent pas de MedicineRecord. Les afficher explicitement dans le tableau.
-    osteopathy_programs = []
-    if any(str(cat).startswith('MANUAL') for cat in categories):
-        from django.db.models import Q
-        osteopathy_programs = list(OsteopathyProgram.objects.filter(
-            Q(start_date__gte=month_start) | Q(sessions__date__gte=month_start),
-            is_active__in=[True, False],
-        ).select_related('patient', 'invoice').prefetch_related('sessions').distinct())
-        for program in osteopathy_programs:
-            sessions_month = [x for x in program.sessions.all() if x.date >= month_start]
-            program.display_date = (program.start_date if program.start_date >= month_start
-                                    else (sessions_month[0].date if sessions_month else program.start_date))
-            program.display_category = (f"Ostéopathie — {program.sessions_done}/"
-                                        f"{program.sessions_prescribed} séances réalisées")
-            program.display_billed = (program.invoice.amount_original
-                                      if program.invoice_id and program.start_date >= month_start
-                                      else None)
-            program.display_currency = (program.invoice.currency_original
-                                        if program.invoice_id else 'USD')
+    # Séances d'ostéopathie : elles sont stockées dans OsteopathySession,
+    # pas dans MedicineRecord. Les afficher séparément dans le tableau manuel.
+    osteo_sessions = []
+    if 'MANUAL' in categories:
+        osteo_sessions = list(OsteopathySession.objects.filter(
+            date__gte=month_start, date__lte=today
+        ).select_related('program', 'program__patient', 'program__patient__company', 'program__invoice').prefetch_related('program__invoice__payments').order_by('-date', '-pk'))
+        # Répartition du programme d'ostéopathie : utiliser le montant GLOBAL
+        # facturé du programme (et non le tarif unitaire d'une séance).
+        from .models import get_active_medicine_split
+        for session in osteo_sessions:
+            program = session.program
+            cfg = MedicineSplitConfig.objects.filter(
+                category=MedicineSplitConfig.Categories.MANUAL,
+                is_active=True, effective_from__lte=program.created_at,
+            ).order_by('-effective_from').first()
+            if cfg:
+                prescriber_pct, center_pct = cfg.prescriber_pct, cfg.center_pct
+            else:
+                prescriber_pct, center_pct = get_active_medicine_split(MedicineSplitConfig.Categories.MANUAL)
+            total = program.total_amount_usd or Decimal('0')
+            prescriber_gross = (total * prescriber_pct / 100).quantize(Decimal('0.01'))
+            center_gross = (total * center_pct / 100).quantize(Decimal('0.01'))
+            paid_ratio = ratio_paye(program.invoice)
+            session.billed_amount_usd = total
+            session.prescriber_name_display = '—'  # le modèle actuel ne stocke pas le prescripteur du programme
+            session.part_presc_paye = (prescriber_gross * _ratio_part(program)).quantize(Decimal('0.01'))
+            session.part_centre_paye = (center_gross * paid_ratio).quantize(Decimal('0.01'))
 
     # Parts centre sur l'ENCAISSÉ (prorata du paiement de la facture) ;
     # part prescripteur à 100% pour les entreprises partenaires (le centre avance).
@@ -91,15 +99,13 @@ def _page(request, categories, title):
         'medecins': medecins,
         'configs_medecins': json.dumps(configs_medecins),
         'records': records,
-        'osteopathy_programs': osteopathy_programs,
+        'osteo_sessions': osteo_sessions,
         'parts_attente_count': len(parts_attente),
         'parts_attente_total': sum((r.part_presc_paye for r in parts_attente), Decimal('0')),
         'totals': {
-            'billed': (sum(r.amount_usd for r in records)
-                       + sum((op.invoice.amount_usd for op in osteopathy_programs
-                              if op.invoice_id and op.start_date >= month_start), Decimal('0'))),
-            'prescriber': sum((r.part_presc_paye for r in records), Decimal('0')),
-            'center': sum((r.part_centre_paye for r in records), Decimal('0')),
+            'billed': sum(r.amount_usd for r in records) + sum((s.billed_amount_usd for s in osteo_sessions), Decimal('0')),
+            'prescriber': sum((r.part_presc_paye for r in records), Decimal('0')) + sum((s.part_presc_paye for s in osteo_sessions), Decimal('0')),
+            'center': sum((r.part_centre_paye for r in records), Decimal('0')) + sum((s.part_centre_paye for s in osteo_sessions), Decimal('0')),
         },
     })
 

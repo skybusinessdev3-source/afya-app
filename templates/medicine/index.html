@@ -68,6 +68,7 @@
                 <input id="m-prestation-other" type="text" placeholder="Précisez l'autre prestation…"
                        class="hidden w-full px-3 py-2.5 rounded-xl border border-brand-400 dark:border-brand-700 bg-white dark:bg-gray-800 text-sm">
 
+                <div id="m-standard-fields" class="space-y-2">
                 <!-- Médecin du centre (config individuelle possible) ou externe -->
                 <select id="m-prescriber-id" class="w-full px-3 py-2.5 rounded-xl border border-gray-300 dark:border-gray-700 bg-white dark:bg-gray-800 text-sm"
                         onchange="onPrescriberChange(); updatePreview();">
@@ -126,6 +127,7 @@
                         class="w-full py-3 rounded-xl bg-gradient-to-r from-brand-500 to-brand-700 text-white font-semibold active:scale-[.98]">
                     Enregistrer
                 </button>
+                </div><!-- /m-standard-fields -->
             </div>
         </div>
     </div>
@@ -189,25 +191,22 @@
                             </td>
                             <td class="px-4 py-3 text-right text-brand-600 dark:text-brand-400 font-semibold">{{ r.part_centre_paye }} $</td>
                         </tr>
+                        {% empty %}
+                        {% if not osteo_sessions %}<tr><td colspan="7" class="px-4 py-8 text-center text-gray-400">Aucune prestation ce mois-ci.</td></tr>{% endif %}
                         {% endfor %}
-                        {% for op in osteopathy_programs %}
+                        {% for s in osteo_sessions %}
                         <tr class="hover:bg-gray-50 dark:hover:bg-gray-800/60 transition">
-                            <td class="px-4 py-3 whitespace-nowrap">{{ op.display_date|date:"d/m/Y" }}</td>
-                            <td class="px-4 py-3 font-medium">{{ op.patient }}</td>
-                            <td class="px-4 py-3 text-gray-400">{{ op.display_category }}</td>
-                            <td class="px-4 py-3 text-gray-400">—</td>
-                            <td class="px-4 py-3 text-right font-semibold">
-                                {% if op.display_billed is not None %}{{ op.display_billed }} {{ op.display_currency }}{% else %}Forfait antérieur{% endif %}
-                            </td>
-                            <td class="px-4 py-3 text-right text-gray-400">0,00 $</td>
-                            <td class="px-4 py-3 text-right text-brand-600 dark:text-brand-400 font-semibold">0,00 $</td>
+                            <td class="px-4 py-3 whitespace-nowrap">{{ s.date|date:"d/m/Y" }}</td>
+                            <td class="px-4 py-3 font-medium">{{ s.program.patient }}</td>
+                            <td class="px-4 py-3 text-gray-400">Ostéopathie</td>
+                            <td class="px-4 py-3 text-gray-400">{{ s.prescriber_name_display }}</td>
+                            <td class="px-4 py-3 text-right font-semibold">{{ s.billed_amount_usd|floatformat:2 }} USD</td>
+                            <td class="px-4 py-3 text-right text-gray-400">{{ s.part_presc_paye|floatformat:2 }} $</td>
+                            <td class="px-4 py-3 text-right text-brand-600 dark:text-brand-400 font-semibold">{{ s.part_centre_paye|floatformat:2 }} $</td>
                         </tr>
                         {% endfor %}
-                        {% if not records and not osteopathy_programs %}
-                        <tr><td colspan="7" class="px-4 py-8 text-center text-gray-400">Aucune prestation ce mois-ci.</td></tr>
-                        {% endif %}
                     </tbody>
-                    {% if records or osteopathy_programs %}
+                    {% if records or osteo_sessions %}
                     <tfoot>
                         <tr class="border-t-2 border-brand-200 dark:border-brand-900 font-bold bg-brand-50 dark:bg-brand-950/40">
                             <td colspan="4" class="px-4 py-3">Totaux du mois</td>
@@ -262,6 +261,9 @@ const CONFIGS_MEDECINS = {{ configs_medecins|safe }};
 const RATE_FC = 2250; // indicatif — le serveur fige le vrai taux
 let medPatient = null, mTimer = null, osteoProgram = null;
 
+// Initialise l'affichage selon la catégorie sélectionnée au chargement.
+document.addEventListener('DOMContentLoaded', onCategoryChange);
+
 /* ================= PATIENT ================= */
 const mpInput = document.getElementById('m-patient-search');
 mpInput.addEventListener('input', () => {
@@ -304,41 +306,55 @@ function clearMedPatient() {
 
 /* ================= CATÉGORIE / APERÇU ================= */
 function onCategoryChange() {
-    const cat = document.getElementById('m-category').value;
+    const select = document.getElementById('m-category');
+    const cat = select ? select.value : '';
     const isOsteo = cat === 'OSTEOPATHIE';
-    document.getElementById('m-prestation-other').classList.toggle('hidden', !cat.endsWith('_OTHER'));
-    document.getElementById('m-osteo-panel').classList.toggle('hidden', !isOsteo);
-    document.getElementById('m-submit-standard').classList.toggle('hidden', isOsteo);
-    ['m-prescriber-id','m-prescriber','m-prescriber-paid','m-amount','m-currency','m-paid','m-paid-currency','m-pay2-row','m-obs','m-preview'].forEach(id => {
-        const el = document.getElementById(id);
-        if (el) {
-            const wrapper = el.closest('label') || el.closest('.flex') || el;
-            if (id === 'm-prescriber-id' || id === 'm-prescriber' || id === 'm-prescriber-paid' ||
-                id === 'm-amount' || id === 'm-paid' || id === 'm-pay2-row' || id === 'm-obs' || id === 'm-preview') {
-                wrapper.classList.toggle('hidden', isOsteo);
-            }
-        }
-    });
-    const mixButton = document.querySelector('button[onclick*="togglePayMix"]');
-    if (mixButton) mixButton.classList.toggle('hidden', isOsteo);
-    if (isOsteo && medPatient) refreshOsteoStatus();
+
+    const otherInput = document.getElementById('m-prestation-other');
+    if (otherInput) otherInput.classList.toggle('hidden', !cat.endsWith('_OTHER'));
+
+    const osteoPanel = document.getElementById('m-osteo-panel');
+    const standardFields = document.getElementById('m-standard-fields');
+
+    if (osteoPanel) osteoPanel.classList.toggle('hidden', !isOsteo);
+    if (standardFields) standardFields.classList.toggle('hidden', isOsteo);
+
+    if (isOsteo) {
+        if (medPatient) refreshOsteoStatus();
+    } else {
+        osteoProgram = null;
+    }
 }
 
 async function refreshOsteoStatus() {
     if (!medPatient || document.getElementById('m-category').value !== 'OSTEOPATHIE') return;
-    const res = await fetch(`{% url 'medicine:osteopathy_program_status' %}?patient_id=${medPatient.id}`);
-    const data = await res.json();
     const newBox = document.getElementById('m-osteo-new');
     const oldBox = document.getElementById('m-osteo-existing');
-    osteoProgram = data.has_program ? data.program : null;
-    newBox.classList.toggle('hidden', !!osteoProgram);
-    oldBox.classList.toggle('hidden', !osteoProgram);
-    if (osteoProgram) {
-        document.getElementById('m-osteo-summary').innerHTML =
-            `<b>${osteoProgram.patient}</b><br>Prescrites : ${osteoProgram.prescribed} · Effectuées : ${osteoProgram.done} · Restantes : ${osteoProgram.remaining}<br>Programme : ${Number(osteoProgram.total_usd).toFixed(2)} $ · Tarif unitaire : ${Number(osteoProgram.unit_usd).toFixed(2)} $`;
-        const btn = oldBox.querySelector('button');
-        btn.disabled = osteoProgram.remaining <= 0;
-        btn.textContent = osteoProgram.remaining <= 0 ? 'Programme terminé' : 'Valider la séance';
+    const feedback = document.getElementById('m-osteo-feedback');
+
+    try {
+        const res = await fetch(`{% url 'medicine:osteopathy_program_status' %}?patient_id=${encodeURIComponent(medPatient.id)}`);
+        if (!res.ok) throw new Error(`Erreur serveur (${res.status})`);
+        const data = await res.json();
+        if (!data.success) throw new Error(data.message || 'Impossible de vérifier le programme.');
+
+        osteoProgram = data.has_program ? data.program : null;
+        newBox.classList.toggle('hidden', !!osteoProgram);
+        oldBox.classList.toggle('hidden', !osteoProgram);
+        feedback.classList.add('hidden');
+
+        if (osteoProgram) {
+            document.getElementById('m-osteo-summary').innerHTML =
+                `<b>${osteoProgram.patient}</b><br>Prescrites : ${osteoProgram.prescribed} · Effectuées : ${osteoProgram.done} · Restantes : ${osteoProgram.remaining}<br>Programme : ${Number(osteoProgram.total_usd).toFixed(2)} $ · Tarif unitaire : ${Number(osteoProgram.unit_usd).toFixed(2)} $`;
+            const btn = oldBox.querySelector('button');
+            btn.disabled = osteoProgram.remaining <= 0;
+            btn.textContent = osteoProgram.remaining <= 0 ? 'Programme terminé' : 'Valider la séance';
+        }
+    } catch (error) {
+        osteoProgram = null;
+        newBox.classList.remove('hidden');
+        oldBox.classList.add('hidden');
+        osteoFeedback(false, error.message || 'Erreur lors du chargement du programme.');
     }
 }
 
