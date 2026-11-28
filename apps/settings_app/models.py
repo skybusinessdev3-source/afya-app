@@ -188,6 +188,7 @@ class MedicineSplitConfig(TimeStampedModel):
         GENERAL_CONSULTATION = 'GENERAL_CONSULTATION', 'Médecine générale — Consultation'
         GENERAL_OTHER = 'GENERAL_OTHER', 'Médecine générale — Autre prestation'
         MANUAL = 'MANUAL', 'Médecine manuelle'
+        MANUAL_OSTEOPATHY = 'MANUAL_OSTEOPATHY', 'Médecine manuelle — Ostéopathie'
         MANUAL_OTHER = 'MANUAL_OTHER', 'Médecine manuelle — Autre prestation'
 
     category = models.CharField(max_length=30, choices=Categories.choices)

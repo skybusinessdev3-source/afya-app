@@ -20,6 +20,7 @@ def get_active_medicine_split(category):
         MedicineSplitConfig.Categories.GENERAL_CONSULTATION: (Decimal('20'), Decimal('80')),
         MedicineSplitConfig.Categories.GENERAL_OTHER: (Decimal('40'), Decimal('60')),
         MedicineSplitConfig.Categories.MANUAL: (Decimal('20'), Decimal('80')),
+        MedicineSplitConfig.Categories.MANUAL_OSTEOPATHY: (Decimal('20'), Decimal('80')),
         MedicineSplitConfig.Categories.MANUAL_OTHER: (Decimal('20'), Decimal('80')),
     }
     return defaults.get(category, (Decimal('0'), Decimal('100')))

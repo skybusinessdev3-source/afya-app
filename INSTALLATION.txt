@@ -1,0 +1,22 @@
+CORRECTIF — CONFIGURATION DE LA RÉPARTITION OSTÉOPATHIE
+
+Fichiers inclus :
+- apps/settings_app/models.py
+- apps/medicine/models.py
+- apps/medicine/views.py
+- apps/settings_app/migrations/0008_medicine_osteopathy_split_category.py
+
+Installation :
+1. Sauvegarder ces quatre fichiers du projet.
+2. Extraire le ZIP à la racine du projet en conservant les chemins.
+3. Exécuter : python manage.py migrate
+4. Redémarrer Django.
+5. Ouvrir Configuration > Médecine : le choix « Médecine manuelle — Ostéopathie »
+   apparaît dans la liste de répartition.
+6. Enregistrer le pourcentage prescripteur et centre (total = 100 %).
+
+Compatibilité :
+Si aucune configuration Ostéopathie dédiée n'existe encore, les anciens programmes
+continuent d'utiliser la configuration Médecine manuelle.
+
+Ce ZIP ne pousse rien sur GitHub et ne déploie rien en production.

@@ -38,26 +38,37 @@ def _page(request, categories, title):
         osteo_sessions = list(OsteopathySession.objects.filter(
             date__gte=month_start, date__lte=today
         ).select_related('program', 'program__patient', 'program__patient__company', 'program__invoice').prefetch_related('program__invoice__payments').order_by('-date', '-pk'))
-        # Répartition du programme d'ostéopathie : utiliser le montant GLOBAL
-        # facturé du programme (et non le tarif unitaire d'une séance).
+        # Répartition du programme : base = montant global facturé, jamais tarif unitaire.
         from .models import get_active_medicine_split
         for session in osteo_sessions:
             program = session.program
             cfg = MedicineSplitConfig.objects.filter(
-                category=MedicineSplitConfig.Categories.MANUAL,
-                is_active=True, effective_from__lte=program.created_at,
+                category=MedicineSplitConfig.Categories.MANUAL_OSTEOPATHY,
+                is_active=True,
+                effective_from__date__lte=session.date,
             ).order_by('-effective_from').first()
+            if cfg is None:
+                cfg = MedicineSplitConfig.objects.filter(
+                    category=MedicineSplitConfig.Categories.MANUAL,
+                    is_active=True,
+                    effective_from__date__lte=session.date,
+                ).order_by('-effective_from').first()
             if cfg:
                 prescriber_pct, center_pct = cfg.prescriber_pct, cfg.center_pct
             else:
-                prescriber_pct, center_pct = get_active_medicine_split(MedicineSplitConfig.Categories.MANUAL)
+                prescriber_pct, center_pct = get_active_medicine_split(
+                    MedicineSplitConfig.Categories.MANUAL_OSTEOPATHY
+                )
             total = program.total_amount_usd or Decimal('0')
-            prescriber_gross = (total * prescriber_pct / 100).quantize(Decimal('0.01'))
-            center_gross = (total * center_pct / 100).quantize(Decimal('0.01'))
+            prescriber_gross = (total * prescriber_pct / Decimal('100')).quantize(Decimal('0.01'))
+            center_gross = (total * center_pct / Decimal('100')).quantize(Decimal('0.01'))
             paid_ratio = ratio_paye(program.invoice)
             session.billed_amount_usd = total
-            session.prescriber_name_display = '—'  # le modèle actuel ne stocke pas le prescripteur du programme
-            session.part_presc_paye = (prescriber_gross * _ratio_part(program)).quantize(Decimal('0.01'))
+            session.unit_amount_usd = program.unit_price_usd or Decimal('0')
+            session.prescriber_name_display = '—'
+            session.part_presc_paye = (
+                prescriber_gross * _ratio_part(program)
+            ).quantize(Decimal('0.01'))
             session.part_centre_paye = (center_gross * paid_ratio).quantize(Decimal('0.01'))
 
     # Parts centre sur l'ENCAISSÉ (prorata du paiement de la facture) ;
@@ -103,9 +114,18 @@ def _page(request, categories, title):
         'parts_attente_count': len(parts_attente),
         'parts_attente_total': sum((r.part_presc_paye for r in parts_attente), Decimal('0')),
         'totals': {
-            'billed': sum(r.amount_usd for r in records) + sum((s.billed_amount_usd for s in osteo_sessions), Decimal('0')),
-            'prescriber': sum((r.part_presc_paye for r in records), Decimal('0')) + sum((s.part_presc_paye for s in osteo_sessions), Decimal('0')),
-            'center': sum((r.part_centre_paye for r in records), Decimal('0')) + sum((s.part_centre_paye for s in osteo_sessions), Decimal('0')),
+            'billed': sum(r.amount_usd for r in records) + sum(
+                (p.total_amount_usd for p in {s.program_id: s.program for s in osteo_sessions}.values()),
+                Decimal('0')
+            ),
+            'prescriber': sum((r.part_presc_paye for r in records), Decimal('0')) + sum(
+                (s.part_presc_paye for s in {s.program_id: s for s in osteo_sessions}.values()),
+                Decimal('0')
+            ),
+            'center': sum((r.part_centre_paye for r in records), Decimal('0')) + sum(
+                (s.part_centre_paye for s in {s.program_id: s for s in osteo_sessions}.values()),
+                Decimal('0')
+            ),
         },
     })
 
