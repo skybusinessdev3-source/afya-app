@@ -12,7 +12,7 @@ from django.views.decorators.http import require_POST
 from apps.audit.models import AuditLog
 from apps.audit.utils import log_event
 from apps.core.utils import can_backdate, parse_operation_date
-from apps.finance.models import Invoice, Payment
+from apps.finance.models import Invoice, Payment, get_current_rate
 from apps.finance.views import _creance_info
 from apps.patients.models import Patient
 from .models import PharmacyProduct, PharmacySale, StockMovement
@@ -100,7 +100,30 @@ def sale_create(request):
         currency = data.get('currency', 'USD')
         total_usd = sum(p.price_usd * q for p, q in lines)
         total_fc = sum(p.price_fc * q for p, q in lines)
+        if currency not in ('USD', 'FC'):
+            return JsonResponse({'success': False, 'message': "Devise de facturation invalide."}, status=400)
         due = total_fc if currency == 'FC' else total_usd
+
+        # Valider les paiements avant de toucher au stock ou de créer la facture.
+        cur1 = data.get('paid_currency', currency)
+        cur2 = data.get('paid_currency2') or ('FC' if cur1 == 'USD' else 'USD')
+        paiements = [
+            (Decimal(str(data.get('amount_paid', '0') or '0')), cur1),
+            (Decimal(str(data.get('amount_paid2', '0') or '0')), cur2),
+        ]
+        if any(not amount.is_finite() or amount < 0 for amount, _ in paiements):
+            return JsonResponse({'success': False, 'message': "Montants de paiement invalides."}, status=400)
+        if any(cur not in ('USD', 'FC') for _, cur in paiements):
+            return JsonResponse({'success': False, 'message': "Devise de paiement invalide."}, status=400)
+        paiements = [(amount, cur) for amount, cur in paiements if amount > 0]
+        transaction_rate = get_current_rate() if (currency == 'FC' or any(cur == 'FC' for _, cur in paiements)) else Decimal('1')
+        paid_usd = sum((
+            (amount / transaction_rate).quantize(Decimal('0.01')) if cur == 'FC' else amount
+            for amount, cur in paiements
+        ), Decimal('0.00'))
+        invoice_usd = (due / transaction_rate).quantize(Decimal('0.01')) if currency == 'FC' else due
+        if paid_usd > invoice_usd:
+            return JsonResponse({'success': False, 'message': f"Paiement supérieur au montant de la facture ({invoice_usd} $)."}, status=400)
 
         # Ventes + mouvements (créés par le modèle)
         for product, qty in lines:
@@ -110,7 +133,7 @@ def sale_create(request):
             log_event(user=request.user, action=AuditLog.Actions.CREATE,
                       module='pharmacy', obj=sale, ip_address=get_client_ip(request))
 
-        invoice = Invoice.objects.create(
+        invoice = Invoice(
             patient=patient,
             label=f"Pharmacie — {len(lines)} article(s)",
             amount_original=due,
@@ -118,25 +141,21 @@ def sale_create(request):
             date=op_date,
             created_by=request.user,
         )
+        if currency == 'FC':
+            invoice._conversion_rate = transaction_rate
+        invoice.save()
         log_event(user=request.user, action=AuditLog.Actions.CREATE,
                   module='finance', obj=invoice, ip_address=get_client_ip(request))
 
-        # --- Paiements éventuels — 1 ou 2 devises (paiement mixte $ + FC) ---
-        cur1 = data.get('paid_currency', currency)
-        paiements = [
-            (Decimal(str(data.get('amount_paid', '0') or '0')), cur1),
-            (Decimal(str(data.get('amount_paid2', '0') or '0')),
-             data.get('paid_currency2') or ('FC' if cur1 == 'USD' else 'USD')),
-        ]
-        paiements = [(a, c) for a, c in paiements if a > 0]
+        # --- Paiements éventuels — taux unique pour le paiement mixte ---
         for amount_paid, cur in paiements:
-            payment = Payment.objects.create(
-                invoice=invoice,
-                amount_original=amount_paid,
-                currency_original=cur,
-                date=op_date,
-                received_by=request.user,
+            payment = Payment(
+                invoice=invoice, amount_original=amount_paid,
+                currency_original=cur, date=op_date, received_by=request.user,
             )
+            if cur == 'FC':
+                payment._conversion_rate = transaction_rate
+            payment.save()
             log_event(user=request.user, action=AuditLog.Actions.CREATE,
                       module='finance', obj=payment, ip_address=get_client_ip(request))
 

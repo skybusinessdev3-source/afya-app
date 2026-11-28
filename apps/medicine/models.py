@@ -7,7 +7,7 @@ from apps.core.models import TimeStampedModel
 from apps.accounts.models import User
 from apps.patients.models import Patient
 from apps.settings_app.models import MedicineSplitConfig, PrescriberConfig, Staff
-from apps.finance.models import CurrencyAmountMixin, Invoice, get_current_rate
+from apps.finance.models import CurrencyAmountMixin, Invoice
 
 
 def get_active_medicine_split(category):
@@ -54,12 +54,9 @@ class MedicineRecord(TimeStampedModel, CurrencyAmountMixin):
     def save(self, *args, **kwargs):
         if self.pk is None:
             # 1) Conversion d'abord (sinon amount_usd est None pour les splits)
-            if self.currency_original == self.Currencies.USD:
-                self.rate_used = Decimal('1')
-                self.amount_usd = self.amount_original
-            else:
-                self.rate_used = get_current_rate()
-                self.amount_usd = (self.amount_original / self.rate_used).quantize(Decimal('0.01'))
+            self.rate_used, self.amount_usd = self.calculate_usd(
+                rate=getattr(self, '_conversion_rate', None)
+            )
             # 2) Répartition figée — config INDIVIDUELLE du médecin d'abord
             #    (tarif × % plafonné au montant facturé), sinon split global.
             config = None

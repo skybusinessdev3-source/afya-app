@@ -1,4 +1,4 @@
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 
 from django.core.exceptions import ValidationError
 from django.db import models
@@ -39,13 +39,45 @@ class CurrencyAmountMixin(models.Model):
     class Meta:
         abstract = True
 
-    def save(self, *args, **kwargs):
+    def calculate_usd(self, rate=None):
+        """Calcule le montant comptable USD avec arrondi monétaire explicite."""
+        if self.currency_original not in self.Currencies.values:
+            raise ValidationError({"currency_original": "Devise non prise en charge (USD ou FC uniquement)."})
+        try:
+            amount = Decimal(str(self.amount_original))
+        except (InvalidOperation, TypeError, ValueError):
+            raise ValidationError({"amount_original": "Montant invalide."})
+        if not amount.is_finite() or amount <= 0:
+            raise ValidationError({"amount_original": "Le montant doit être strictement positif."})
         if self.currency_original == self.Currencies.USD:
-            self.rate_used = Decimal('1')
-            self.amount_usd = self.amount_original
-        else:  # FC → conversion avec le taux du jour
-            self.rate_used = get_current_rate()
-            self.amount_usd = (self.amount_original / self.rate_used).quantize(Decimal('0.01'))
+            return Decimal('1'), amount.quantize(Decimal('0.01'), rounding=ROUND_HALF_UP)
+        conversion_rate = Decimal(str(rate if rate is not None else get_current_rate()))
+        if not conversion_rate.is_finite() or conversion_rate <= 0:
+            raise ValidationError("Le taux de change doit être strictement positif.")
+        return conversion_rate, (amount / conversion_rate).quantize(Decimal('0.01'), rounding=ROUND_HALF_UP)
+
+    def save(self, *args, **kwargs):
+        # Le taux est figé à la création. Si le montant est corrigé ensuite,
+        # recalculer sa contre-valeur avec CE taux historique, jamais le taux du jour.
+        update_fields = kwargs.get('update_fields')
+        if self._state.adding:
+            if self.rate_used is None or self.amount_usd is None:
+                self.rate_used, self.amount_usd = self.calculate_usd(
+                    rate=getattr(self, '_conversion_rate', None)
+                )
+        else:
+            fields = set(update_fields) if update_fields is not None else None
+            if fields is None or fields.intersection({'amount_original', 'currency_original'}):
+                original = type(self).objects.only('currency_original').get(pk=self.pk)
+                if original.currency_original != self.currency_original:
+                    raise ValidationError({
+                        'currency_original': 'La devise d’une transaction existante ne peut pas être changée. '
+                                             'Annulez-la puis créez une nouvelle opération.'
+                    })
+                historical_rate = self.rate_used if self.currency_original == self.Currencies.FC else Decimal('1')
+                self.rate_used, self.amount_usd = self.calculate_usd(rate=historical_rate)
+                if fields is not None:
+                    kwargs['update_fields'] = fields.union({'rate_used', 'amount_usd'})
         super().save(*args, **kwargs)
 
 
@@ -86,7 +118,7 @@ class Invoice(TimeStampedModel, CurrencyAmountMixin):
 
     @property
     def amount_paid_usd(self):
-        return sum(p.amount_usd for p in self.payments.filter(status=Payment.Status.VALID))
+        return sum((p.amount_usd for p in self.payments.filter(status=Payment.Status.VALID)), Decimal('0.00'))
 
     @property
     def balance_usd(self):

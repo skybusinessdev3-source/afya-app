@@ -567,42 +567,47 @@ async function submitServiceEdit(btn) {
 }
 
 /* ================= CONVERSION AUTO $ ↔ FC ================= */
-const EX_RATE = parseFloat(document.getElementById('ex-rate').value || '2250');
+const EX_RATE = Number(document.getElementById('ex-rate')?.value || 0);
+const validRate = Number.isFinite(EX_RATE) && EX_RATE > 0;
+const toNumber = value => {
+    if (value === '' || value === null || value === undefined) return null;
+    const number = Number(value);
+    return Number.isFinite(number) && number >= 0 ? number : null;
+};
+const syncCurrencyFields = (source, target, direction) => {
+    if (!source || !target) return;
+    const value = toNumber(source.value);
+    if (value === null || source.value.trim() === '' || !validRate) {
+        target.value = '';
+        return;
+    }
+    target.value = direction === 'usd-to-fc'
+        ? String(Math.round(value * EX_RATE))
+        : (value / EX_RATE).toFixed(2);
+};
 
-document.querySelectorAll('input[id^="exu-"]').forEach(inp => {
-    const id = inp.id.split('-')[1];
-    inp.addEventListener('input', () => {
-        const usd = parseFloat(inp.value);
-        if (usd > 0) document.getElementById(`exf-${id}`).value = Math.round(usd * EX_RATE);
-    });
+// Prix des examens : chaque paire est synchronisée dans les deux sens.
+document.querySelectorAll('input[id^="exu-"]').forEach(usdInput => {
+    const suffix = usdInput.id.slice(4);
+    const fcInput = document.getElementById(`exf-${suffix}`);
+    usdInput.addEventListener('input', () => syncCurrencyFields(usdInput, fcInput, 'usd-to-fc'));
 });
-document.querySelectorAll('input[id^="exf-"]').forEach(inp => {
-    const id = inp.id.split('-')[1];
-    inp.addEventListener('input', () => {
-        const fc = parseFloat(inp.value);
-        if (fc > 0) document.getElementById(`exu-${id}`).value = (fc / EX_RATE).toFixed(2);
-    });
+document.querySelectorAll('input[id^="exf-"]').forEach(fcInput => {
+    const suffix = fcInput.id.slice(4);
+    const usdInput = document.getElementById(`exu-${suffix}`);
+    fcInput.addEventListener('input', () => syncCurrencyFields(fcInput, usdInput, 'fc-to-usd'));
 });
 
-// Conversion dans le formulaire d'ajout de service
-document.getElementById('sv-usd').addEventListener('input', () => {
-    const usd = parseFloat(c('sv-usd'));
-    if (usd > 0) document.getElementById('sv-fc').value = Math.round(usd * EX_RATE);
-});
-document.getElementById('sv-fc').addEventListener('input', () => {
-    const fc = parseFloat(c('sv-fc'));
-    if (fc > 0) document.getElementById('sv-usd').value = (fc / EX_RATE).toFixed(2);
-});
+// Ajout et modification d'un service.
+const svUsd = document.getElementById('sv-usd');
+const svFc = document.getElementById('sv-fc');
+svUsd?.addEventListener('input', () => syncCurrencyFields(svUsd, svFc, 'usd-to-fc'));
+svFc?.addEventListener('input', () => syncCurrencyFields(svFc, svUsd, 'fc-to-usd'));
 
-// Conversion dans le modal de modification de service
-document.getElementById('sm-usd').addEventListener('input', () => {
-    const usd = parseFloat(document.getElementById('sm-usd').value);
-    if (usd > 0) document.getElementById('sm-fc').value = Math.round(usd * EX_RATE);
-});
-document.getElementById('sm-fc').addEventListener('input', () => {
-    const fc = parseFloat(document.getElementById('sm-fc').value);
-    if (fc > 0) document.getElementById('sm-usd').value = (fc / EX_RATE).toFixed(2);
-});
+const smUsd = document.getElementById('sm-usd');
+const smFc = document.getElementById('sm-fc');
+smUsd?.addEventListener('input', () => syncCurrencyFields(smUsd, smFc, 'usd-to-fc'));
+smFc?.addEventListener('input', () => syncCurrencyFields(smFc, smUsd, 'fc-to-usd'));
 
 /* ================= CODES D'INVITATION ================= */
 async function generateCode(btn) {

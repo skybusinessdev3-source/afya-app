@@ -4,6 +4,7 @@ from decimal import Decimal, InvalidOperation
 
 from django.contrib.auth.decorators import login_required
 from django.core.paginator import Paginator
+from django.core.exceptions import ValidationError
 from django.db import transaction
 from django.http import JsonResponse
 from django.shortcuts import render
@@ -134,50 +135,53 @@ def creance_decide(request):
 @require_POST
 @transaction.atomic
 def debt_pay(request):
-    """Enregistre un paiement contre une facture impayée (régularisation de dette)."""
+    """Enregistre un ou deux paiements avec un taux FC identique et figé."""
     try:
         data = json.loads(request.body)
-        inv = Invoice.objects.get(pk=data.get('invoice_id'))
+        inv = Invoice.objects.select_for_update().get(pk=data.get('invoice_id'))
         if inv.status == Invoice.Status.CANCELLED:
-            return JsonResponse({'success': False, 'message': "Facture annulée — paiement impossible."},
-                                status=400)
+            return JsonResponse({'success': False, 'message': "Facture annulée — paiement impossible."}, status=400)
 
-        # Date d'opération (saisie différée — réservée aux responsables)
         op_date, err = parse_operation_date(request.user, data.get('date'))
         if err:
             return JsonResponse({'success': False, 'message': err}, status=403)
 
-        # 1 ou 2 paiements (paiement mixte $ + FC)
         cur1 = data.get('currency', 'USD')
-        paiements = [
+        cur2 = data.get('currency2') or ('FC' if cur1 == 'USD' else 'USD')
+        raw_payments = [
             (Decimal(str(data.get('amount', '0') or '0')), cur1),
-            (Decimal(str(data.get('amount2', '0') or '0')),
-             data.get('currency2') or ('FC' if cur1 == 'USD' else 'USD')),
+            (Decimal(str(data.get('amount2', '0') or '0')), cur2),
         ]
-        paiements = [(a, c) for a, c in paiements if a > 0]
+        if any(not amount.is_finite() or amount < 0 for amount, _ in raw_payments):
+            return JsonResponse({'success': False, 'message': "Les montants doivent être positifs ou nuls."}, status=400)
+        if any(currency not in ('USD', 'FC') for _, currency in raw_payments):
+            return JsonResponse({'success': False, 'message': "Devise invalide (USD ou FC uniquement)."}, status=400)
+        paiements = [(amount, currency) for amount, currency in raw_payments if amount > 0]
         if not paiements:
             return JsonResponse({'success': False, 'message': "Le montant doit être positif."}, status=400)
 
-        # Anti trop-perçu : on compare le TOTAL en USD (taux figé à l'enregistrement)
-        rate = get_current_rate()
-        total_usd = sum(((a / rate).quantize(Decimal('0.01')) if c == 'FC' else a)
-                        for a, c in paiements)
+        # Un seul instantané du taux pour tout le paiement mixte.
+        rate = get_current_rate() if any(currency == 'FC' for _, currency in paiements) else Decimal('1')
+        total_usd = sum((
+            (amount / rate).quantize(Decimal('0.01')) if currency == 'FC' else amount
+            for amount, currency in paiements
+        ), Decimal('0.00'))
         if total_usd > inv.balance_usd:
             return JsonResponse({'success': False,
-                                 'message': f"Montant supérieur au reste dû ({inv.balance_usd} $)."},
-                                status=400)
+                                 'message': f"Montant supérieur au reste dû ({inv.balance_usd} $)."}, status=400)
 
         for amount, currency in paiements:
-            payment = Payment.objects.create(
-                invoice=inv,
-                amount_original=amount,
-                currency_original=currency,
-                date=op_date,
-                received_by=request.user,
+            payment = Payment(
+                invoice=inv, amount_original=amount, currency_original=currency,
+                date=op_date, received_by=request.user,
             )
+            if currency == 'FC':
+                payment._conversion_rate = rate
+            payment.save()
             log_event(user=request.user, action=AuditLog.Actions.CREATE,
                       module='finance', obj=payment, ip_address=get_client_ip(request))
 
+        inv.refresh_from_db()
         reste = inv.balance_usd
         msg = (f"Facture {inv.reference} soldée ✔" if reste <= 0
                else f"Paiement enregistré — reste dû : {reste} $.")
@@ -185,7 +189,7 @@ def debt_pay(request):
 
     except Invoice.DoesNotExist:
         return JsonResponse({'success': False, 'message': "Facture introuvable."}, status=404)
-    except (InvalidOperation, ValueError):
+    except (InvalidOperation, ValueError, TypeError):
         return JsonResponse({'success': False, 'message': "Montant invalide."}, status=400)
 
 # ================= OPÉRATIONS (annuler / modifier — SUPERUSER uniquement) =================
@@ -520,8 +524,8 @@ def operation_update(request):
                 obj.amount_original = Decimal(str(f['amount']))
                 if obj.amount_original <= 0:
                     return JsonResponse({'success': False, 'message': "Montant invalide."}, status=400)
-            if f.get('currency') in ('USD', 'FC'):
-                obj.currency_original = f['currency']
+            if f.get('currency') and f['currency'] != obj.currency_original:
+                return JsonResponse({'success': False, 'message': "La devise d'un paiement existant est figée. Annulez-le puis recréez l'opération."}, status=400)
             if f.get('date'):
                 obj.date = date_cls.fromisoformat(f['date'])
             if f.get('method') in ('CASH', 'MOBILE_MONEY', 'BANK'):
@@ -537,8 +541,8 @@ def operation_update(request):
                 obj.amount_original = Decimal(str(f['amount']))
                 if obj.amount_original <= 0:
                     return JsonResponse({'success': False, 'message': "Montant invalide."}, status=400)
-            if f.get('currency') in ('USD', 'FC'):
-                obj.currency_original = f['currency']
+            if f.get('currency') and f['currency'] != obj.currency_original:
+                return JsonResponse({'success': False, 'message': "La devise d'une dépense existante est figée. Annulez-la puis recréez l'opération."}, status=400)
             if f.get('date'):
                 obj.date = date_cls.fromisoformat(f['date'])
             obj.save()
@@ -569,7 +573,7 @@ def operation_update(request):
                   ip_address=get_client_ip(request))
         return JsonResponse({'success': True, 'message': msg})
 
-    except (InvalidOperation, ValueError) as e:
+    except (InvalidOperation, ValueError, ValidationError) as e:
         return JsonResponse({'success': False, 'message': f"Données invalides : {e}"}, status=400)
     except Exception as e:
         return JsonResponse({'success': False, 'message': f"Introuvable : {e}"}, status=404)
