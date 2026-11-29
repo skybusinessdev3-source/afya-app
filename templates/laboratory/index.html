@@ -1,3 +1,4 @@
+{% load l10n %}
 {% extends 'base.html' %}
 {% block page_title %}Laboratoire{% endblock %}
 
@@ -465,7 +466,7 @@ function updateTotal() {
 document.getElementById('l-currency').addEventListener('change', updateTotal);
 
 /* Aperçu répartition 20/60/40 */
-const RATE_FC = 2250; // indication seulement — le calcul réel est figé côté serveur
+const RATE_FC = Number("{{ taux|unlocalize }}") || 2300; // même taux que le serveur
 function previewSplits(totalInCurrency) {
     const box = document.getElementById('l-preview');
     if (!totalInCurrency || totalInCurrency <= 0) { box.classList.add('hidden'); return; }

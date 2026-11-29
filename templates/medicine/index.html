@@ -1,3 +1,4 @@
+{% load l10n %}
 {% extends 'base.html' %}
 {% block page_title %}{{ page_title }}{% endblock %}
 
@@ -258,7 +259,7 @@
 <script>
 const PCTS = {{ pcts|safe }};
 const CONFIGS_MEDECINS = {{ configs_medecins|safe }};
-const RATE_FC = 2250; // indicatif — le serveur fige le vrai taux
+const RATE_FC = Number("{{ taux|unlocalize }}") || 2300; // même taux que le serveur
 let medPatient = null, mTimer = null, osteoProgram = null;
 
 // Initialise l'affichage selon la catégorie sélectionnée au chargement.

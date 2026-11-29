@@ -1,0 +1,968 @@
+{% load static %}
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>{% block title %}CRF-MK — AFYA APP{% endblock %}</title>
+    <!-- PWA -->
+    <link rel="icon" type="image/png" href="{% static 'icons/icon-192.png' %}">
+    <link rel="manifest" href="{% static 'manifest.json' %}">
+    <meta name="theme-color" content="#00ad53">
+    <meta name="mobile-web-app-capable" content="yes">
+    <meta name="apple-mobile-web-app-capable" content="yes">
+    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+    <link rel="apple-touch-icon" href="{% static 'icons/apple-touch-icon.png' %}">
+    <script>
+        if ('serviceWorker' in navigator) {
+            navigator.serviceWorker.register('/sw.js', {scope: '/'}).catch(() => {});
+        }
+    </script>
+
+    <!-- Thème appliqué AVANT le rendu (zéro flash) -->
+    <script>
+        (function () {
+            const stored = localStorage.getItem('afya-theme');
+            if (stored === 'dark' || (!stored && window.matchMedia('(prefers-color-scheme: dark)').matches)) {
+                document.documentElement.classList.add('dark');
+            }
+        })();
+    </script>
+
+    <script src="https://cdn.tailwindcss.com"></script>
+    <script src="https://unpkg.com/lucide@latest"></script>
+
+    <script>
+        tailwind.config = {
+            darkMode: 'class',
+            theme: {
+                extend: {
+                    colors: {
+                        brand: {
+                            50:  '#eafff3', 100: '#c8ffe0', 200: '#92ffc4',
+                            300: '#4bf89f', 400: '#13e97c', 500: '#00d166',
+                            600: '#00ad53', 700: '#018945', 800: '#066c39',
+                            900: '#075931', 950: '#01321b',
+                        }
+                    },
+                    fontFamily: { sans: ['Inter', 'system-ui', 'sans-serif'] }
+                }
+            }
+        }
+
+        function toggleTheme() {
+            const isDark = document.documentElement.classList.toggle('dark');
+            localStorage.setItem('afya-theme', isDark ? 'dark' : 'light');
+        }
+        window.matchMedia('(prefers-color-scheme: dark)').addEventListener('change', (e) => {
+            if (!localStorage.getItem('afya-theme')) {
+                document.documentElement.classList.toggle('dark', e.matches);
+            }
+        });
+
+        /* Tiroir latéral (mobile) */
+        function openDrawer() {
+            document.getElementById('drawer').classList.remove('-translate-x-full');
+            const b = document.getElementById('drawer-backdrop');
+            b.classList.remove('opacity-0', 'pointer-events-none');
+        }
+        function closeDrawer() {
+            document.getElementById('drawer').classList.add('-translate-x-full');
+            const b = document.getElementById('drawer-backdrop');
+            b.classList.add('opacity-0', 'pointer-events-none');
+        }
+        /* Actions rapides du FAB */
+        function toggleQuickActions() {
+            document.getElementById('quick-actions').classList.toggle('hidden');
+        }
+        /* Notifications */
+        async function markAllRead() {
+            await fetch("{% url 'notifications:mark_all_read' %}", {
+                method: 'POST',
+                headers: { 'X-CSRFToken': (document.cookie.match(/csrftoken=([^;]+)/) || [])[1] },
+            });
+            location.reload();
+        }
+
+        /* ================= CRÉANCES — confirmation avant stockage =================
+           Après chaque opération qui laisse un reste à payer, le serveur renvoie
+           « creance » → ce modal demande si on la stocke (toutes ne sont pas
+           importantes). Les patients d'entreprises (ex : LTJ) ne sont JAMAIS
+           concernés : leurs impayés partent au rapport entreprises. */
+        let _creancePending = null;
+        function askCreance(data) {
+            if (!data || !data.creance) return false;
+            _creancePending = data.creance;
+            document.getElementById('cr-patient').textContent = data.creance.patient;
+            document.getElementById('cr-balance').textContent = data.creance.balance + ' $';
+            document.getElementById('cr-ref').textContent = data.creance.reference;
+            document.getElementById('creance-modal').classList.remove('hidden');
+            lucide.createIcons();
+            return true;
+        }
+        async function submitCreance(decision) {
+            if (!_creancePending) { location.reload(); return; }
+            try {
+                await fetch("{% url 'finance:creance_decide' %}", {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json',
+                               'X-CSRFToken': (document.cookie.match(/csrftoken=([^;]+)/) || [])[1] },
+                    body: JSON.stringify({ invoice_id: _creancePending.invoice_id, decision: decision }),
+                });
+            } catch (e) {}
+            location.reload();
+        }
+
+        /* ================= ALARMES RAPPELS RDV =================
+           Polling toutes les 20 s : si une nouvelle notification arrive →
+           sirène + vibration + bannière + notification navigateur.
+           (Le endpoint déclenche aussi les rappels dus côté serveur.) */
+        let _lastUnread = null, _audioCtx = null, _alarmOsc = null;
+
+        function _unlockAudio() {
+            try { _audioCtx = _audioCtx || new (window.AudioContext || window.webkitAudioContext)(); } catch (e) {}
+            if ('Notification' in window && Notification.permission === 'default') {
+                Notification.requestPermission().then(function (p) {
+                    if (p === 'granted') _subscribePush();
+                });
+            } else if ('Notification' in window && Notification.permission === 'granted') {
+                _subscribePush();
+            }
+        }
+        document.addEventListener('click', _unlockAudio, { once: true });
+
+        /* ================= WEB PUSH (alarme même application fermée) =================
+           Abonne ce navigateur au service push : le service worker reçoit les
+           rappels même quand tous les onglets AFYA sont fermés. */
+        function _urlB64ToUint8Array(base64String) {
+            const padding = '='.repeat((4 - base64String.length % 4) % 4);
+            const base64 = (base64String + padding).replace(/-/g, '+').replace(/_/g, '/');
+            const rawData = atob(base64);
+            return Uint8Array.from([...rawData].map(c => c.charCodeAt(0)));
+        }
+
+        let _pushTried = false;
+        async function _subscribePush() {
+            if (_pushTried) return;
+            _pushTried = true;
+            const vapidKey = '{{ vapid_public_key|default:"" }}'.trim();
+            if (!vapidKey) return;                       // clé pas encore configurée (.env)
+            if (!('serviceWorker' in navigator) || !('PushManager' in window)) return;
+            if (!('Notification' in window) || Notification.permission !== 'granted') return;
+            try {
+                const reg = await navigator.serviceWorker.ready;
+                let sub = await reg.pushManager.getSubscription();
+                if (!sub) {
+                    sub = await reg.pushManager.subscribe({
+                        userVisibleOnly: true,
+                        applicationServerKey: _urlB64ToUint8Array(vapidKey),
+                    });
+                }
+                await fetch("{% url 'notifications:push_subscribe' %}", {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json',
+                               'X-CSRFToken': (document.cookie.match(/csrftoken=([^;]+)/) || [])[1] },
+                    body: JSON.stringify(sub.toJSON()),
+                });
+            } catch (e) { /* l'utilisateur a refusé ou le navigateur ne supporte pas */ }
+        }
+
+        // Si la permission est déjà accordée, on s'abonne tout de suite (sans attendre un clic)
+        {% if user.is_authenticated %}
+        if ('Notification' in window && Notification.permission === 'granted') {
+            _subscribePush();
+        }
+        {% endif %}
+
+        function _playAlarm() {
+            if (!_audioCtx) return;
+            _stopAlarm();
+            try {
+                const t0 = _audioCtx.currentTime;
+                const osc = _audioCtx.createOscillator();
+                const gain = _audioCtx.createGain();
+                osc.type = 'square';
+                for (let i = 0; i < 24; i++) {
+                    osc.frequency.setValueAtTime(i % 2 ? 660 : 880, t0 + i * 0.5);
+                }
+                gain.gain.setValueAtTime(0.12, t0);
+                osc.connect(gain).connect(_audioCtx.destination);
+                osc.start(t0); osc.stop(t0 + 12);
+                _alarmOsc = osc;
+            } catch (e) {}
+        }
+        function _stopAlarm() {
+            if (_alarmOsc) { try { _alarmOsc.stop(); } catch (e) {} _alarmOsc = null; }
+            document.getElementById('alarm-banner')?.classList.add('hidden');
+        }
+
+        function _showAlarmBanner(n) {
+            const b = document.getElementById('alarm-banner');
+            if (!b || !n) return;
+            document.getElementById('alarm-text').textContent = n.title + ' — ' + n.message;
+            document.getElementById('alarm-link').href = n.link || '#';
+            b.classList.remove('hidden');
+        }
+
+        {% if user.is_authenticated %}
+        async function _checkNotifs() {
+            try {
+                const res = await fetch("{% url 'notifications:api_unread' %}",
+                                        { headers: { 'X-Requested-With': 'XMLHttpRequest' } });
+                if (!res.ok) return;
+                const data = await res.json();
+                if (_lastUnread !== null && data.count > _lastUnread) {
+                    _playAlarm();
+                    if (navigator.vibrate) navigator.vibrate([400, 200, 400, 200, 400]);
+                    const n = data.latest[0];
+                    if (n) {
+                        _showAlarmBanner(n);
+                        if ('Notification' in window && Notification.permission === 'granted') {
+                            new Notification(n.title, { body: n.message, tag: 'afya-' + n.id });
+                        }
+                    }
+                }
+                _lastUnread = data.count;
+            } catch (e) {}
+        }
+        setInterval(_checkNotifs, 20000);
+        _checkNotifs();
+        {% endif %}
+
+        /* ================= PAIEMENT MIXTE (2 devises) — générique =================
+           Utilisé par pharmacie, labo, médecine, domicile, dettes :
+           ids attendus : {p}-paid2, {p}-paid-currency2, {p}-pay2-row */
+        function togglePayMix(p) {
+            const row = document.getElementById(p + '-pay2-row');
+            if (!row) return;
+            if (row.style.display !== 'flex') {
+                row.style.display = 'flex';
+                const c1 = document.getElementById(p + '-paid-currency')
+                        || document.getElementById(p + '-currency');
+                const c2 = document.getElementById(p + '-paid-currency2');
+                if (c1 && c2) c2.value = (c1.value === 'USD') ? 'FC' : 'USD';
+            } else {
+                row.style.display = 'none';
+                const a2 = document.getElementById(p + '-paid2');
+                if (a2) a2.value = '';
+            }
+        }
+
+        /* ================= SIDEBAR REPLIABLE (Kimi-style) ================= */
+        function toggleSidebar() {
+            const sb = document.getElementById('app-sidebar');
+            const hidden = sb.classList.toggle('sidebar-collapsed');
+            localStorage.setItem('afya-sidebar', hidden ? '1' : '0');
+            updateSidebarBtn(hidden);
+        }
+        function updateSidebarBtn(hidden) {
+            const btn = document.getElementById('sidebar-toggle-btn');
+            if (!btn) return;
+            btn.innerHTML = `<i data-lucide="${hidden ? 'panel-left-open' : 'panel-left-close'}" class="w-5 h-5"></i>`;
+            btn.title = hidden ? 'Afficher le menu' : 'Masquer le menu';
+            lucide.createIcons();
+        }
+    </script>
+
+    <style>
+        /* ================= ANIMATIONS ================= */
+        @keyframes fadeUp {
+            from { opacity: 0; transform: translateY(16px); }
+            to   { opacity: 1; transform: translateY(0); }
+        }
+        @keyframes popIn {
+            0%   { transform: scale(.6); opacity: 0; }
+            70%  { transform: scale(1.08); }
+            100% { transform: scale(1); opacity: 1; }
+        }
+        @keyframes floatY {
+            0%, 100% { transform: translateY(0); }
+            50%      { transform: translateY(-6px); }
+        }
+        @keyframes slideInLeft {
+            from { opacity: 0; transform: translateX(-24px); }
+            to   { opacity: 1; transform: translateX(0); }
+        }
+        @keyframes glowPulse {
+            0%, 100% { box-shadow: 0 0 6px rgba(0, 209, 102, .4); }
+            50%      { box-shadow: 0 0 18px rgba(0, 209, 102, .8); }
+        }
+
+        .animate-fade-up       { animation: fadeUp .5s cubic-bezier(.22,1,.36,1) both; }
+        .animate-pop-in        { animation: popIn .45s cubic-bezier(.34,1.56,.64,1) both; }
+        .animate-slide-in-left { animation: slideInLeft .4s ease both; }
+        .animate-glow          { animation: glowPulse 2.5s ease-in-out infinite; }
+
+        .stagger > * { animation: fadeUp .55s cubic-bezier(.22,1,.36,1) both; }
+        .stagger > *:nth-child(1) { animation-delay: .05s; }
+        .stagger > *:nth-child(2) { animation-delay: .12s; }
+        .stagger > *:nth-child(3) { animation-delay: .19s; }
+        .stagger > *:nth-child(4) { animation-delay: .26s; }
+        .stagger > *:nth-child(5) { animation-delay: .33s; }
+        .stagger > *:nth-child(6) { animation-delay: .40s; }
+
+        .side-link { transition: background-color .25s, color .25s, transform .2s, box-shadow .25s; }
+        .side-link svg { transition: transform .35s cubic-bezier(.34,1.56,.64,1); }
+        .side-link:hover { transform: translateX(4px); }
+        .side-link:hover svg { transform: scale(1.25) rotate(-8deg); }
+        .side-link.active-link {
+            background: linear-gradient(90deg, rgba(0,209,102,.22), rgba(0,209,102,.06));
+            color: #4bf89f;
+            font-weight: 600;
+            box-shadow: inset 3px 0 0 #00d166, 0 0 14px rgba(0,209,102,.25);
+        }
+
+        .hover-lift { transition: transform .3s cubic-bezier(.22,1,.36,1), box-shadow .3s; }
+        .hover-lift:hover {
+            transform: translateY(-5px);
+            box-shadow: 0 12px 30px -10px rgba(0, 173, 83, .35);
+        }
+
+        .bottom-nav {
+            backdrop-filter: blur(20px) saturate(1.4);
+            -webkit-backdrop-filter: blur(20px) saturate(1.4);
+        }
+        .bottom-item { transition: color .25s, transform .25s cubic-bezier(.34,1.56,.64,1); }
+        .bottom-item:active { transform: scale(.85); }
+        .bottom-item.active { color: #4bf89f; }
+        .bottom-item.active svg { animation: popIn .35s cubic-bezier(.34,1.56,.64,1); }
+        .bottom-item .dot { transition: opacity .3s, transform .3s; opacity: 0; transform: scale(0); }
+        .bottom-item.active .dot { opacity: 1; transform: scale(1); }
+
+        .fab {
+            animation: floatY 3.5s ease-in-out infinite;
+            box-shadow: 0 8px 24px -6px rgba(0, 209, 102, .55);
+        }
+        .fab:active { transform: scale(.9); }
+
+        /* ================= SIDEBAR REPLIABLE ================= */
+        #app-sidebar { transition: width .3s cubic-bezier(.22,1,.36,1), opacity .25s ease; }
+        #app-sidebar.sidebar-collapsed {
+            width: 0;
+            opacity: 0;
+            pointer-events: none;
+            border-right-width: 0;
+            overflow: hidden;
+        }
+
+        a, button { transition: all .2s ease; }
+    </style>
+
+    {% block extra_css %}{% endblock %}
+</head>
+
+<body class="bg-gray-100 dark:bg-gray-950 text-gray-800 dark:text-gray-100 font-sans antialiased overflow-x-hidden">
+
+{% if user.is_authenticated %}
+<!-- ================= SPLASH (à chaque actualisation) ================= -->
+<div id="app-splash" class="fixed inset-0 z-[9999] flex items-center justify-center cursor-pointer select-none"
+     style="background:#02100a; transition: opacity .45s ease; display:none;">
+    <style>
+        #app-splash .sp-halo { position:absolute; border-radius:50%; filter:blur(80px); opacity:.35; animation:spHalo 8s ease-in-out infinite; }
+        @keyframes spHalo { 0%,100%{transform:translate(0,0) scale(1);} 50%{transform:translate(40px,-30px) scale(1.15);} }
+        #app-splash .sp-logo { animation:spLogoIn .9s cubic-bezier(.34,1.56,.64,1) both, spBeat 1.6s ease-in-out 1s infinite; }
+        @keyframes spLogoIn { from{transform:scale(.3) rotate(-10deg); opacity:0;} to{transform:scale(1) rotate(0); opacity:1;} }
+        @keyframes spBeat { 0%,100%{transform:scale(1);} 12%{transform:scale(1.08);} 24%{transform:scale(1);} 36%{transform:scale(1.05);} 48%{transform:scale(1);} }
+        #app-splash .sp-letter { display:inline-block; opacity:0; transform:translateY(24px); animation:spLetter .5s cubic-bezier(.34,1.56,.64,1) forwards; }
+        @keyframes spLetter { to{opacity:1; transform:translateY(0);} }
+        #app-splash .sp-loadbar { animation:spFill 1.5s ease-out .2s forwards; }
+        @keyframes spFill { from{width:0;} to{width:100%;} }
+        #app-splash .sp-fade { animation:spFade .8s ease both; }
+        @keyframes spFade { from{opacity:0;} to{opacity:1;} }
+    </style>
+
+    <!-- Halos d'ambiance -->
+    <div class="sp-halo w-96 h-96 bg-brand-600 top-[-10%] left-[-10%]"></div>
+    <div class="sp-halo w-[28rem] h-[28rem] bg-brand-800 bottom-[-15%] right-[-10%]" style="animation-delay:2s"></div>
+    <div class="sp-halo w-64 h-64 bg-brand-500 top-[40%] right-[20%]" style="animation-delay:4s; opacity:.2"></div>
+
+    <div class="relative z-10 flex flex-col items-center gap-5 px-6">
+        <div class="sp-logo">
+            <div class="w-28 h-28 sm:w-36 sm:h-36 rounded-[2rem] bg-gradient-to-br from-brand-400 to-brand-800 flex items-center justify-center shadow-[0_0_60px_rgba(0,209,102,.5)] border border-brand-300/30 overflow-hidden">
+                {% if center_config and center_config.logo %}
+                <img src="{{ center_config.logo.url }}" alt="CRF-MK" class="w-20 h-20 sm:w-24 sm:h-24 object-contain">
+                {% else %}
+                <svg class="w-16 h-16" viewBox="0 0 100 100" fill="none">
+                    <path d="M5 55 H25 L33 30 L42 75 L50 45 L55 55 H70 L75 48 L80 55 H95"
+                          stroke="#ffffff" stroke-width="5" stroke-linecap="round" stroke-linejoin="round"/>
+                </svg>
+                {% endif %}
+            </div>
+        </div>
+        <h1 class="text-3xl sm:text-5xl font-black tracking-widest text-white">
+            {% for letter in "CRF-MK" %}<span class="sp-letter" style="animation-delay: {{ forloop.counter0|add:4 }}00ms">{{ letter }}</span>{% endfor %}
+        </h1>
+        <div class="w-52 sm:w-64 h-1.5 rounded-full bg-white/10 overflow-hidden sp-fade" style="animation-delay:.3s">
+            <div class="sp-loadbar h-full rounded-full bg-gradient-to-r from-brand-500 to-brand-300"></div>
+        </div>
+    </div>
+</div>
+<script>
+(function () {
+    var splash = document.getElementById('app-splash');
+    if (!splash) return;
+    // Le splash ne s'affiche qu'au LANCEMENT de l'app (nouvel onglet / PWA)
+    // ou à une ACTUALISATION (F5) — jamais lors d'une navigation interne
+    // (lien, retour arrière, redirection après une action).
+    var type = 'navigate';
+    try {
+        var nav = performance.getEntriesByType('navigation')[0];
+        if (nav && nav.type) {
+            type = nav.type;
+        } else if (performance.navigation && performance.navigation.type === 1) {
+            type = 'reload';
+        }
+    } catch (e) {}
+    var dejaVu = false;
+    try { dejaVu = !!sessionStorage.getItem('afya_splash_vu'); } catch (e) {}
+    var afficher = (type === 'reload') || (type === 'navigate' && !dejaVu);
+    if (!afficher) { splash.remove(); return; }
+    try { sessionStorage.setItem('afya_splash_vu', '1'); } catch (e) {}
+    splash.style.display = 'flex';
+    var done = false;
+    function hideSplash() {
+        if (done) return;
+        done = true;
+        splash.style.opacity = '0';
+        setTimeout(function () { splash.remove(); }, 500);
+    }
+    setTimeout(hideSplash, 1900);          // disparition auto après l'animation
+    splash.addEventListener('click', hideSplash);  // clic = passer
+})();
+</script>
+{% endif %}
+
+<div class="flex min-h-screen">
+
+    <!-- ================= SIDEBAR (desktop) ================= -->
+    {% if user.is_authenticated %}
+    {% with ns=request.resolver_match.namespace un=request.resolver_match.url_name %}
+    <aside id="app-sidebar" class="hidden lg:flex w-64 flex-col bg-white dark:bg-gray-900/80 dark:backdrop-blur-xl border-r border-gray-200 dark:border-gray-800/80 sticky top-0 h-screen animate-slide-in-left">
+        <a href="{% url 'about' %}" title="À propos de AFYA APP" class="h-16 flex items-center gap-3 px-5 border-b border-gray-200 dark:border-gray-800/80 hover:bg-gray-50 dark:hover:bg-gray-800/40 transition shrink-0">
+            {% if center_config and center_config.logo %}
+            <img src="{{ center_config.logo.url }}" alt="logo CRF-MK" class="w-10 h-10 rounded-xl object-cover shadow-lg shadow-brand-500/30">
+            {% else %}
+            <div class="w-10 h-10 rounded-xl bg-gradient-to-br from-brand-500 to-brand-700 flex items-center justify-center text-white shadow-lg shadow-brand-500/40 animate-glow">
+                <i data-lucide="activity" class="w-6 h-6"></i>
+            </div>
+            {% endif %}
+            <div class="leading-tight">
+                <p class="font-extrabold text-brand-700 dark:text-brand-400">CRF-MK</p>
+                <p class="text-[11px] text-gray-400">AFYA APP</p>
+            </div>
+        </a>
+
+        <nav class="flex-1 overflow-y-auto py-4 px-3 space-y-1 text-sm">
+            <a href="{% url 'dashboard' %}" class="side-link flex items-center gap-3 px-3 py-2.5 rounded-xl {% if un == 'dashboard' %}active-link{% else %}hover:bg-gray-100 dark:hover:bg-gray-800/60{% endif %}">
+                <i data-lucide="layout-dashboard" class="w-5 h-5"></i> Tableau de bord
+            </a>
+            <a href="{% url 'centre:day' %}" class="side-link flex items-center gap-3 px-3 py-2.5 rounded-xl {% if ns == 'centre' %}active-link{% else %}hover:bg-gray-100 dark:hover:bg-gray-800/60{% endif %}">
+                <i data-lucide="stethoscope" class="w-5 h-5"></i> Centre (jour)
+            </a>
+            <a href="{% url 'patients:list' %}" class="side-link flex items-center gap-3 px-3 py-2.5 rounded-xl {% if ns == 'patients' %}active-link{% else %}hover:bg-gray-100 dark:hover:bg-gray-800/60{% endif %}">
+                <i data-lucide="users" class="w-5 h-5"></i> Patients
+            </a>
+            <a href="{% url 'pharmacy:sale' %}" class="side-link flex items-center gap-3 px-3 py-2.5 rounded-xl {% if ns == 'pharmacy' %}active-link{% else %}hover:bg-gray-100 dark:hover:bg-gray-800/60{% endif %}">
+                <i data-lucide="pill" class="w-5 h-5"></i> Pharmacie
+            </a>
+            <a href="{% url 'laboratory:home' %}" class="side-link flex items-center gap-3 px-3 py-2.5 rounded-xl {% if ns == 'laboratory' %}active-link{% else %}hover:bg-gray-100 dark:hover:bg-gray-800/60{% endif %}">
+                <i data-lucide="flask-conical" class="w-5 h-5"></i> Laboratoire
+            </a>
+            <a href="{% url 'medicine:general' %}" class="side-link flex items-center gap-3 px-3 py-2.5 rounded-xl {% if ns == 'medicine' and un == 'general' %}active-link{% else %}hover:bg-gray-100 dark:hover:bg-gray-800/60{% endif %}">
+                <i data-lucide="clipboard-plus" class="w-5 h-5"></i> Médecine générale
+            </a>
+            <a href="{% url 'medicine:manual' %}" class="side-link flex items-center gap-3 px-3 py-2.5 rounded-xl {% if ns == 'medicine' and un == 'manual' %}active-link{% else %}hover:bg-gray-100 dark:hover:bg-gray-800/60{% endif %}">
+                <i data-lucide="hand" class="w-5 h-5"></i> Médecine manuelle
+            </a>
+            <a href="{% url 'home_care:home' %}" class="side-link flex items-center gap-3 px-3 py-2.5 rounded-xl {% if ns == 'home_care' %}active-link{% else %}hover:bg-gray-100 dark:hover:bg-gray-800/60{% endif %}">
+                <i data-lucide="house-plus" class="w-5 h-5"></i> Soins à domicile
+            </a>
+            <a href="{% url 'appointments:calendar' %}" class="side-link flex items-center gap-3 px-3 py-2.5 rounded-xl {% if ns == 'appointments' %}active-link{% else %}hover:bg-gray-100 dark:hover:bg-gray-800/60{% endif %}">
+                <i data-lucide="calendar-days" class="w-5 h-5"></i> Rendez-vous
+            </a>
+            <a href="{% url 'reports:daily' %}" class="side-link flex items-center gap-3 px-3 py-2.5 rounded-xl {% if ns == 'reports' %}active-link{% else %}hover:bg-gray-100 dark:hover:bg-gray-800/60{% endif %}">
+                <i data-lucide="file-text" class="w-5 h-5"></i> Rapports
+            </a>
+            <a href="{% url 'finance:debts' %}" class="side-link flex items-center gap-3 px-3 py-2.5 rounded-xl {% if ns == 'finance' and un == 'debts' %}active-link{% else %}hover:bg-gray-100 dark:hover:bg-gray-800/60{% endif %}">
+                <i data-lucide="hand-coins" class="w-5 h-5"></i> Dettes
+            </a>
+            <a href="{% url 'reports:entreprises' %}" class="side-link flex items-center gap-3 px-3 py-2.5 rounded-xl {% if un == 'entreprises' %}active-link{% else %}hover:bg-gray-100 dark:hover:bg-gray-800/60{% endif %}">
+                <i data-lucide="building-2" class="w-5 h-5"></i> Entreprises
+            </a>
+            {% if user.is_superuser %}
+            <a href="{% url 'finance:operations' %}" class="side-link flex items-center gap-3 px-3 py-2.5 rounded-xl {% if un == 'operations' %}active-link{% else %}hover:bg-gray-100 dark:hover:bg-gray-800/60{% endif %}">
+                <i data-lucide="history" class="w-5 h-5"></i> Opérations
+            </a>
+            {% endif %}
+            <a href="{% url 'messaging:home' %}" class="side-link flex items-center gap-3 px-3 py-2.5 rounded-xl {% if ns == 'messaging' %}active-link{% else %}hover:bg-gray-100 dark:hover:bg-gray-800/60{% endif %}">
+                <i data-lucide="messages-square" class="w-5 h-5"></i> Messagerie
+            </a>
+            <a href="{% url 'assistant:home' %}" class="side-link flex items-center gap-3 px-3 py-2.5 rounded-xl {% if ns == 'assistant' %}active-link{% else %}hover:bg-gray-100 dark:hover:bg-gray-800/60{% endif %}">
+                <i data-lucide="sparkles" class="w-5 h-5"></i> Assistant IA
+            </a>
+            <a href="{% url 'settings_app:home' %}" class="side-link flex items-center gap-3 px-3 py-2.5 rounded-xl {% if ns == 'settings_app' %}active-link{% else %}hover:bg-gray-100 dark:hover:bg-gray-800/60{% endif %}">
+                <i data-lucide="settings" class="w-5 h-5"></i> Configuration
+            </a>
+        </nav>
+
+        <div class="p-3 border-t border-gray-200 dark:border-gray-800/80">
+            <a href="{% url 'accounts:profile' %}" class="flex items-center gap-3 px-2 py-1.5 rounded-xl hover:bg-gray-100 dark:hover:bg-gray-800/60 transition group">
+                {% if user.avatar %}
+                <img src="{{ user.avatar.url }}" alt="" class="w-9 h-9 rounded-full object-cover border border-brand-500">
+                {% else %}
+                <div class="w-9 h-9 rounded-full bg-gradient-to-br from-brand-400 to-brand-600 flex items-center justify-center text-white font-bold group-hover:scale-110 transition">
+                    {{ request.user.first_name|default:request.user.username|slice:":1"|upper }}
+                </div>
+                {% endif %}
+                <div class="flex-1 min-w-0">
+                    <p class="text-sm font-semibold truncate">{{ request.user.get_full_name|default:request.user.username }}</p>
+                    <p class="text-xs text-gray-400">{{ request.user.get_role_display }}</p>
+                </div>
+                <i data-lucide="chevron-right" class="w-4 h-4 text-gray-400 group-hover:translate-x-1 transition"></i>
+            </a>
+            <form method="post" action="{% url 'logout' %}" class="mt-2">
+                {% csrf_token %}
+                <button type="submit" class="w-full flex items-center gap-2 px-3 py-2 text-sm rounded-xl text-red-500 hover:bg-red-50 dark:hover:bg-red-950/40">
+                    <i data-lucide="log-out" class="w-4 h-4"></i> Déconnexion
+                </button>
+            </form>
+        </div>
+    </aside>
+    {% endwith %}
+    {% endif %}
+
+    <!-- ================= ZONE PRINCIPALE ================= -->
+    <div class="flex-1 flex flex-col min-w-0">
+
+        <header class="h-16 sticky top-0 z-30 bg-white/80 dark:bg-gray-900/70 backdrop-blur-lg border-b border-gray-200 dark:border-gray-800/80 flex items-center justify-between px-4 sm:px-6">
+            {% if user.is_authenticated %}
+            <div class="flex items-center min-w-0">
+                {% if request.resolver_match.url_name != 'dashboard' %}
+                <button onclick="if (window.history.length > 1) { window.history.back(); } else { window.location.href = '{% url 'dashboard' %}'; }"
+                        title="Retour à la page précédente"
+                        class="w-10 h-10 rounded-xl border border-gray-200 dark:border-gray-700 hover:bg-gray-100 dark:hover:bg-gray-800 flex items-center justify-center mr-2 shrink-0">
+                    <i data-lucide="arrow-left" class="w-5 h-5"></i>
+                </button>
+                {% endif %}
+                <button id="sidebar-toggle-btn" onclick="toggleSidebar()" title="Masquer le menu"
+                        class="hidden lg:flex w-10 h-10 rounded-xl border border-gray-200 dark:border-gray-700 hover:bg-gray-100 dark:hover:bg-gray-800 items-center justify-center mr-3 shrink-0">
+                    <i data-lucide="panel-left-close" class="w-5 h-5"></i>
+                </button>
+                <div class="lg:hidden flex items-center gap-2">
+                    <button onclick="openDrawer()" title="Menu"
+                            class="w-10 h-10 rounded-xl border border-gray-200 dark:border-gray-700 hover:bg-gray-100 dark:hover:bg-gray-800 flex items-center justify-center">
+                        <i data-lucide="menu" class="w-5 h-5"></i>
+                    </button>
+                    <a href="{% url 'dashboard' %}" class="flex items-center gap-2">
+                        {% if center_config and center_config.logo %}
+                        <img src="{{ center_config.logo.url }}" alt="logo" class="w-9 h-9 rounded-lg object-cover shadow-md">
+                        {% else %}
+                        <div class="w-9 h-9 rounded-lg bg-gradient-to-br from-brand-500 to-brand-700 flex items-center justify-center text-white shadow-md shadow-brand-500/30">
+                            <i data-lucide="activity" class="w-5 h-5"></i>
+                        </div>
+                        {% endif %}
+                        <span class="font-extrabold text-brand-700 dark:text-brand-400">CRF-MK</span>
+                    </a>
+                </div>
+                <a href="{% url 'about' %}" title="À propos de AFYA APP" class="hidden lg:block text-lg font-bold hover:text-brand-600 dark:hover:text-brand-400 transition truncate">{% block page_title %}AFYA APP{% endblock %}</a>
+            </div>
+            {% else %}
+            <div class="flex items-center gap-2">
+                {% if center_config and center_config.logo %}
+                <img src="{{ center_config.logo.url }}" alt="logo" class="w-9 h-9 rounded-lg object-cover">
+                {% else %}
+                <div class="w-9 h-9 rounded-lg bg-gradient-to-br from-brand-500 to-brand-700 flex items-center justify-center text-white">
+                    <i data-lucide="activity" class="w-5 h-5"></i>
+                </div>
+                {% endif %}
+                <span class="font-extrabold text-brand-700 dark:text-brand-400">CRF-MK</span>
+            </div>
+            {% endif %}
+
+            <div class="flex items-center gap-2">
+                {% if user.is_authenticated %}
+                <!-- Recherche globale (Ctrl+K) -->
+                <button onclick="openGlobalSearch()" title="Recherche globale (Ctrl+K)"
+                        class="hidden md:flex items-center gap-2 px-3 py-2 w-56 lg:w-64 rounded-xl border border-gray-200 dark:border-gray-700 text-sm text-gray-400 hover:border-brand-400 dark:hover:border-brand-600 hover:text-gray-500 dark:hover:text-gray-300 transition">
+                    <i data-lucide="search" class="w-4 h-4 shrink-0"></i>
+                    <span class="truncate">Rechercher…</span>
+                    <kbd class="ml-auto text-[10px] font-semibold border border-gray-300 dark:border-gray-600 rounded px-1.5 py-0.5 shrink-0">Ctrl K</kbd>
+                </button>
+                <button onclick="openGlobalSearch()" title="Recherche globale (Ctrl+K)"
+                        class="md:hidden w-10 h-10 rounded-xl border border-gray-200 dark:border-gray-700 hover:bg-gray-100 dark:hover:bg-gray-800 flex items-center justify-center">
+                    <i data-lucide="search" class="w-5 h-5"></i>
+                </button>
+                <!-- Cloche notifications -->
+                <div class="relative">
+                    <button onclick="document.getElementById('notif-panel').classList.toggle('hidden')"
+                            class="relative w-10 h-10 rounded-xl border border-gray-200 dark:border-gray-700 hover:bg-gray-100 dark:hover:bg-gray-800 flex items-center justify-center">
+                        <i data-lucide="bell" class="w-5 h-5"></i>
+                        {% if unread_notifications_count %}
+                        <span class="absolute -top-1 -right-1 min-w-4 h-4 px-1 rounded-full bg-red-500 text-white text-[10px] font-bold flex items-center justify-center animate-pop-in">{{ unread_notifications_count }}</span>
+                        {% endif %}
+                    </button>
+                    <div id="notif-panel" class="hidden absolute right-0 mt-2 w-80 bg-white dark:bg-gray-900 border border-gray-200 dark:border-gray-700 rounded-2xl shadow-2xl z-50 animate-pop-in overflow-hidden">
+                        <div class="p-3 border-b border-gray-200 dark:border-gray-700 flex items-center justify-between">
+                            <b class="text-sm">Notifications</b>
+                            <button onclick="markAllRead()" class="text-xs text-brand-600 dark:text-brand-400 font-semibold hover:underline">Tout marquer lu</button>
+                        </div>
+                        <div class="max-h-72 overflow-y-auto divide-y divide-gray-100 dark:divide-gray-800">
+                            {% for n in latest_notifications %}
+                            <div class="px-3 py-2.5 text-sm {% if not n.is_read %}bg-brand-50 dark:bg-brand-950/40{% endif %}">
+                                <p class="font-semibold">{{ n.title }}</p>
+                                <p class="text-xs text-gray-400">{{ n.message }}</p>
+                                <p class="text-[10px] text-gray-400 mt-0.5">{{ n.created_at|date:"d/m/Y H:i" }}</p>
+                            </div>
+                            {% empty %}
+                            <p class="p-4 text-sm text-gray-400 text-center">Aucune notification.</p>
+                            {% endfor %}
+                        </div>
+                    </div>
+                </div>
+                {% endif %}
+                <button onclick="toggleTheme()" title="Changer de thème"
+                        class="w-10 h-10 rounded-xl border border-gray-200 dark:border-gray-700 hover:bg-gray-100 dark:hover:bg-gray-800 flex items-center justify-center">
+                    <span class="dark:hidden"><i data-lucide="moon" class="w-5 h-5"></i></span>
+                    <span class="hidden dark:block"><i data-lucide="sun" class="w-5 h-5"></i></span>
+                </button>
+            </div>
+        </header>
+
+        <main class="flex-1 p-4 sm:p-6 pb-28 lg:pb-8 {% if not user.is_authenticated %}p-0 sm:p-0 pb-0{% endif %}">
+            {% if messages %}
+                {% for message in messages %}
+                    <div class="mb-4 px-4 py-3 rounded-xl animate-pop-in {% if message.tags == 'success' %}bg-brand-100 dark:bg-brand-950/70 text-brand-800 dark:text-brand-300 border border-brand-300 dark:border-brand-800{% else %}bg-red-100 dark:bg-red-950/70 text-red-800 dark:text-red-300 border border-red-300 dark:border-red-800{% endif %}">
+                        {{ message }}
+                    </div>
+                {% endfor %}
+            {% endif %}
+            {% block content %}{% endblock %}
+        </main>
+    </div>
+</div>
+
+<!-- ================= TIROIR LATÉRAL (mobile/tablette) ================= -->
+{% if user.is_authenticated %}
+{% with ns=request.resolver_match.namespace un=request.resolver_match.url_name %}
+<div id="drawer-backdrop" onclick="closeDrawer()"
+     class="fixed inset-0 z-40 bg-black/50 backdrop-blur-sm opacity-0 pointer-events-none transition-opacity duration-300 lg:hidden"></div>
+
+<aside id="drawer"
+       class="fixed top-0 left-0 z-50 h-full w-72 bg-white dark:bg-gray-900/95 dark:backdrop-blur-xl border-r border-gray-200 dark:border-gray-800 shadow-2xl -translate-x-full transition-transform duration-300 ease-out lg:hidden flex flex-col">
+
+    <div class="h-16 flex items-center justify-between px-5 border-b border-gray-200 dark:border-gray-800">
+        <div class="flex items-center gap-2">
+            {% if center_config and center_config.logo %}
+            <img src="{{ center_config.logo.url }}" alt="logo" class="w-9 h-9 rounded-lg object-cover shadow-md">
+            {% else %}
+            <div class="w-9 h-9 rounded-lg bg-gradient-to-br from-brand-500 to-brand-700 flex items-center justify-center text-white">
+                <i data-lucide="activity" class="w-5 h-5"></i>
+            </div>
+            {% endif %}
+            <span class="font-extrabold text-brand-700 dark:text-brand-400">CRF-MK</span>
+        </div>
+        <button onclick="closeDrawer()" class="w-9 h-9 rounded-xl hover:bg-gray-100 dark:hover:bg-gray-800 flex items-center justify-center">
+            <i data-lucide="x" class="w-5 h-5"></i>
+        </button>
+    </div>
+
+    <nav class="flex-1 overflow-y-auto py-4 px-3 space-y-1 text-sm">
+        <p class="px-3 pb-1 text-xs font-bold uppercase tracking-wider text-gray-400">Opérations</p>
+        <a href="{% url 'centre:day' %}" onclick="closeDrawer()" class="side-link flex items-center gap-3 px-3 py-2.5 rounded-xl {% if ns == 'centre' %}active-link{% else %}hover:bg-gray-100 dark:hover:bg-gray-800/60{% endif %}">
+            <i data-lucide="stethoscope" class="w-5 h-5"></i> Centre (jour)
+        </a>
+        <a href="{% url 'pharmacy:sale' %}" onclick="closeDrawer()" class="side-link flex items-center gap-3 px-3 py-2.5 rounded-xl {% if ns == 'pharmacy' %}active-link{% else %}hover:bg-gray-100 dark:hover:bg-gray-800/60{% endif %}">
+            <i data-lucide="pill" class="w-5 h-5"></i> Pharmacie
+        </a>
+        <a href="{% url 'laboratory:home' %}" onclick="closeDrawer()" class="side-link flex items-center gap-3 px-3 py-2.5 rounded-xl {% if ns == 'laboratory' %}active-link{% else %}hover:bg-gray-100 dark:hover:bg-gray-800/60{% endif %}">
+            <i data-lucide="flask-conical" class="w-5 h-5"></i> Laboratoire
+        </a>
+        <a href="{% url 'home_care:home' %}" onclick="closeDrawer()" class="side-link flex items-center gap-3 px-3 py-2.5 rounded-xl {% if ns == 'home_care' %}active-link{% else %}hover:bg-gray-100 dark:hover:bg-gray-800/60{% endif %}">
+            <i data-lucide="house-plus" class="w-5 h-5"></i> Soins à domicile
+        </a>
+        <a href="{% url 'appointments:calendar' %}" onclick="closeDrawer()" class="side-link flex items-center gap-3 px-3 py-2.5 rounded-xl {% if ns == 'appointments' %}active-link{% else %}hover:bg-gray-100 dark:hover:bg-gray-800/60{% endif %}">
+            <i data-lucide="calendar-days" class="w-5 h-5"></i> Rendez-vous
+        </a>
+
+        <p class="px-3 pt-4 pb-1 text-xs font-bold uppercase tracking-wider text-gray-400">Gestion</p>
+        <a href="{% url 'reports:daily' %}" onclick="closeDrawer()" class="side-link flex items-center gap-3 px-3 py-2.5 rounded-xl {% if ns == 'reports' %}active-link{% else %}hover:bg-gray-100 dark:hover:bg-gray-800/60{% endif %}">
+            <i data-lucide="file-text" class="w-5 h-5"></i> Rapports
+        </a>
+        <a href="{% url 'finance:debts' %}" onclick="closeDrawer()" class="side-link flex items-center gap-3 px-3 py-2.5 rounded-xl {% if ns == 'finance' and un == 'debts' %}active-link{% else %}hover:bg-gray-100 dark:hover:bg-gray-800/60{% endif %}">
+            <i data-lucide="hand-coins" class="w-5 h-5"></i> Dettes
+        </a>
+        <a href="{% url 'reports:entreprises' %}" onclick="closeDrawer()" class="side-link flex items-center gap-3 px-3 py-2.5 rounded-xl {% if un == 'entreprises' %}active-link{% else %}hover:bg-gray-100 dark:hover:bg-gray-800/60{% endif %}">
+            <i data-lucide="building-2" class="w-5 h-5"></i> Entreprises
+        </a>
+        {% if user.is_superuser %}
+        <a href="{% url 'finance:operations' %}" onclick="closeDrawer()" class="side-link flex items-center gap-3 px-3 py-2.5 rounded-xl {% if un == 'operations' %}active-link{% else %}hover:bg-gray-100 dark:hover:bg-gray-800/60{% endif %}">
+            <i data-lucide="history" class="w-5 h-5"></i> Opérations
+        </a>
+        {% endif %}
+        <a href="{% url 'messaging:home' %}" onclick="closeDrawer()" class="side-link flex items-center gap-3 px-3 py-2.5 rounded-xl {% if ns == 'messaging' %}active-link{% else %}hover:bg-gray-100 dark:hover:bg-gray-800/60{% endif %}">
+            <i data-lucide="messages-square" class="w-5 h-5"></i> Messagerie
+        </a>
+        <a href="{% url 'assistant:home' %}" onclick="closeDrawer()" class="side-link flex items-center gap-3 px-3 py-2.5 rounded-xl {% if ns == 'assistant' %}active-link{% else %}hover:bg-gray-100 dark:hover:bg-gray-800/60{% endif %}">
+            <i data-lucide="sparkles" class="w-5 h-5"></i> Assistant IA
+        </a>
+        <a href="{% url 'medicine:general' %}" onclick="closeDrawer()" class="side-link flex items-center gap-3 px-3 py-2.5 rounded-xl {% if ns == 'medicine' and un == 'general' %}active-link{% else %}hover:bg-gray-100 dark:hover:bg-gray-800/60{% endif %}">
+            <i data-lucide="clipboard-plus" class="w-5 h-5"></i> Médecine générale
+        </a>
+        <a href="{% url 'medicine:manual' %}" onclick="closeDrawer()" class="side-link flex items-center gap-3 px-3 py-2.5 rounded-xl {% if ns == 'medicine' and un == 'manual' %}active-link{% else %}hover:bg-gray-100 dark:hover:bg-gray-800/60{% endif %}">
+            <i data-lucide="hand" class="w-5 h-5"></i> Médecine manuelle
+        </a>
+        <a href="{% url 'settings_app:home' %}" onclick="closeDrawer()" class="side-link flex items-center gap-3 px-3 py-2.5 rounded-xl hover:bg-gray-100 dark:hover:bg-gray-800/60">
+            <i data-lucide="settings" class="w-5 h-5"></i> Administration
+        </a>
+    </nav>
+
+    <div class="p-3 border-t border-gray-200 dark:border-gray-800">
+        <a href="{% url 'accounts:profile' %}" onclick="closeDrawer()" class="flex items-center gap-3 px-2 py-1.5 rounded-xl hover:bg-gray-100 dark:hover:bg-gray-800/60 transition group">
+            {% if user.avatar %}
+            <img src="{{ user.avatar.url }}" alt="" class="w-9 h-9 rounded-full object-cover border border-brand-500">
+            {% else %}
+            <div class="w-9 h-9 rounded-full bg-gradient-to-br from-brand-400 to-brand-600 flex items-center justify-center text-white font-bold group-hover:scale-110 transition">
+                {{ request.user.first_name|default:request.user.username|slice:":1"|upper }}
+            </div>
+            {% endif %}
+            <div class="flex-1 min-w-0">
+                <p class="text-sm font-semibold truncate">{{ request.user.get_full_name|default:request.user.username }}</p>
+                <p class="text-xs text-gray-400">{{ request.user.get_role_display }}</p>
+            </div>
+            <i data-lucide="chevron-right" class="w-4 h-4 text-gray-400 group-hover:translate-x-1 transition"></i>
+        </a>
+        <form method="post" action="{% url 'logout' %}">
+            {% csrf_token %}
+            <button type="submit" class="w-full flex items-center gap-2 px-3 py-2.5 text-sm rounded-xl text-red-500 hover:bg-red-50 dark:hover:bg-red-950/40">
+                <i data-lucide="log-out" class="w-4 h-4"></i> Déconnexion
+            </button>
+        </form>
+    </div>
+</aside>
+{% endwith %}
+{% endif %}
+
+<!-- ================= NAVIGATION BASSE flottante (mobile/tablette) ================= -->
+{% if user.is_authenticated %}
+{% with ns=request.resolver_match.namespace un=request.resolver_match.url_name %}
+<nav class="lg:hidden fixed bottom-4 inset-x-4 z-40">
+    <div class="bottom-nav bg-white/85 dark:bg-gray-900/85 border border-gray-200 dark:border-gray-700/80 rounded-2xl shadow-2xl shadow-black/20 flex items-end justify-around px-2 pt-3 pb-2">
+
+        <a href="{% url 'dashboard' %}" class="bottom-item {% if un == 'dashboard' %}active{% endif %} flex flex-col items-center gap-0.5 w-16 text-gray-500 dark:text-gray-400">
+            <i data-lucide="home" class="w-6 h-6"></i>
+            <span class="text-[10px] font-medium">Accueil</span>
+            <span class="dot w-1.5 h-1.5 rounded-full bg-brand-500"></span>
+        </a>
+
+        <a href="{% url 'patients:list' %}" class="bottom-item {% if ns == 'patients' %}active{% endif %} flex flex-col items-center gap-0.5 w-16 text-gray-500 dark:text-gray-400">
+            <i data-lucide="users" class="w-6 h-6"></i>
+            <span class="text-[10px] font-medium">Patients</span>
+            <span class="dot w-1.5 h-1.5 rounded-full bg-brand-500"></span>
+        </a>
+
+        <!-- Bouton central (+) avec actions rapides -->
+        <div class="relative -mt-8">
+            <button onclick="toggleQuickActions()" title="Nouvelle activité"
+                    class="fab w-14 h-14 rounded-2xl bg-gradient-to-br from-brand-500 to-brand-700 text-white flex items-center justify-center border-4 border-gray-100 dark:border-gray-950">
+                <i data-lucide="plus" class="w-7 h-7"></i>
+            </button>
+            <div id="quick-actions" class="hidden absolute bottom-16 left-1/2 -translate-x-1/2 w-48 bg-white dark:bg-gray-800 border border-gray-200 dark:border-gray-700 rounded-2xl shadow-2xl p-2 space-y-1 animate-pop-in">
+                <a href="{% url 'centre:day' %}" class="flex items-center gap-2 px-3 py-2 rounded-lg text-sm hover:bg-brand-50 dark:hover:bg-brand-950"><i data-lucide="stethoscope" class="w-4 h-4 text-brand-600"></i> Nouvelle séance</a>
+                <a href="{% url 'pharmacy:sale' %}" class="flex items-center gap-2 px-3 py-2 rounded-lg text-sm hover:bg-brand-50 dark:hover:bg-brand-950"><i data-lucide="pill" class="w-4 h-4 text-brand-600"></i> Vente pharmacie</a>
+                <a href="{% url 'home_care:home' %}" class="flex items-center gap-2 px-3 py-2 rounded-lg text-sm hover:bg-brand-50 dark:hover:bg-brand-950"><i data-lucide="house-plus" class="w-4 h-4 text-brand-600"></i> Soins à domicile</a>
+                <a href="{% url 'appointments:calendar' %}" class="flex items-center gap-2 px-3 py-2 rounded-lg text-sm hover:bg-brand-50 dark:hover:bg-brand-950"><i data-lucide="calendar-plus" class="w-4 h-4 text-brand-600"></i> Rendez-vous</a>
+            </div>
+        </div>
+
+        <a href="{% url 'appointments:calendar' %}" class="bottom-item {% if ns == 'appointments' %}active{% endif %} flex flex-col items-center gap-0.5 w-16 text-gray-500 dark:text-gray-400">
+            <i data-lucide="calendar-days" class="w-6 h-6"></i>
+            <span class="text-[10px] font-medium">Agenda</span>
+            <span class="dot w-1.5 h-1.5 rounded-full bg-brand-500"></span>
+        </a>
+
+        <a href="{% url 'messaging:home' %}" class="bottom-item {% if ns == 'messaging' %}active{% endif %} flex flex-col items-center gap-0.5 w-16 text-gray-500 dark:text-gray-400">
+            <i data-lucide="message-circle" class="w-6 h-6"></i>
+            <span class="text-[10px] font-medium">Messages</span>
+            <span class="dot w-1.5 h-1.5 rounded-full bg-brand-500"></span>
+        </a>
+    </div>
+</nav>
+{% endwith %}
+{% endif %}
+
+<script>
+    // Restaurer l'état de la sidebar avant l'affichage
+    (function () {
+        const collapsed = localStorage.getItem('afya-sidebar') === '1';
+        if (collapsed) {
+            document.getElementById('app-sidebar')?.classList.add('sidebar-collapsed');
+        }
+        updateSidebarBtn(collapsed);
+    })();
+    lucide.createIcons();
+</script>
+<!-- ================= BANNIÈRE ALARME RDV ================= -->
+<div id="alarm-banner" class="hidden fixed bottom-4 left-1/2 -translate-x-1/2 z-[60] w-[95%] max-w-lg">
+    <div class="flex items-center gap-3 px-4 py-3 rounded-2xl bg-red-600 text-white shadow-2xl animate-pop-in">
+        <i data-lucide="alarm-clock" class="w-6 h-6 shrink-0 animate-bounce"></i>
+        <p id="alarm-text" class="flex-1 text-sm font-semibold"></p>
+        <a id="alarm-link" href="#" class="shrink-0 text-xs font-bold underline">Voir</a>
+        <button onclick="_stopAlarm()" class="shrink-0 w-8 h-8 rounded-lg bg-white/20 hover:bg-white/30 flex items-center justify-center" title="Arrêter l'alarme">
+            <i data-lucide="x" class="w-4 h-4"></i>
+        </button>
+    </div>
+</div>
+
+<!-- ================= MODAL CRÉANCE ================= -->
+<div id="creance-modal" class="hidden fixed inset-0 z-[70] flex items-center justify-center p-4">
+    <div class="absolute inset-0 bg-black/60 backdrop-blur-sm"></div>
+    <div class="relative w-full max-w-md bg-white dark:bg-gray-900 rounded-2xl shadow-2xl border border-amber-300 dark:border-amber-700 p-6 animate-pop-in">
+        <h3 class="font-bold text-lg flex items-center gap-2 mb-3">
+            <i data-lucide="hand-coins" class="w-5 h-5 text-amber-500"></i> Créance détectée
+        </h3>
+        <p class="text-sm text-gray-600 dark:text-gray-300">
+            <b id="cr-patient"></b> a un reste à payer de
+            <b id="cr-balance" class="text-red-500"></b>
+            <span class="text-gray-400">(<span id="cr-ref"></span>)</span>.
+        </p>
+        <p class="text-sm mt-2 text-gray-500 dark:text-gray-400">
+            Voulez-vous <b>stocker cette créance</b> dans la page Dettes ?
+            <span class="block text-xs mt-1">💡 Toutes les créances ne sont pas importantes — vous décidez à chaque fois.</span>
+        </p>
+        <div class="grid grid-cols-2 gap-3 mt-5">
+            <button onclick="submitCreance('oui')"
+                    class="py-3 rounded-xl bg-gradient-to-r from-brand-500 to-brand-700 text-white font-semibold active:scale-[.98]">
+                Oui, stocker
+            </button>
+            <button onclick="submitCreance('non')"
+                    class="py-3 rounded-xl border-2 border-gray-300 dark:border-gray-700 text-gray-500 dark:text-gray-400 font-semibold active:scale-[.98]">
+                Non, ignorer
+            </button>
+        </div>
+    </div>
+</div>
+{% if user.is_authenticated %}
+<!-- ================= RECHERCHE GLOBALE (Ctrl+K / Ctrl+F) ================= -->
+<div id="search-modal" class="hidden fixed inset-0 z-[80]">
+    <div class="absolute inset-0 bg-black/60 backdrop-blur-sm" onclick="closeGlobalSearch()"></div>
+    <div class="relative w-[94%] max-w-xl mx-auto mt-20 sm:mt-28 bg-white dark:bg-gray-900 rounded-2xl shadow-2xl border border-gray-200 dark:border-gray-700 animate-pop-in overflow-hidden">
+        <div class="flex items-center gap-3 px-4 border-b border-gray-200 dark:border-gray-800">
+            <i data-lucide="search" class="w-5 h-5 text-gray-400 shrink-0"></i>
+            <input id="gs-input" type="text" autocomplete="off" spellcheck="false"
+                   placeholder="Patient, produit, examen…"
+                   class="flex-1 py-4 bg-transparent outline-none text-sm placeholder-gray-400">
+            <kbd class="text-[10px] font-semibold text-gray-400 border border-gray-300 dark:border-gray-600 rounded px-1.5 py-0.5">Esc</kbd>
+        </div>
+        <div id="gs-results" class="max-h-80 overflow-y-auto"></div>
+        <div class="px-4 py-2 border-t border-gray-200 dark:border-gray-800 text-[11px] text-gray-400 flex items-center gap-3">
+            <span><kbd class="border border-gray-300 dark:border-gray-600 rounded px-1">↑</kbd> <kbd class="border border-gray-300 dark:border-gray-600 rounded px-1">↓</kbd> naviguer</span>
+            <span><kbd class="border border-gray-300 dark:border-gray-600 rounded px-1">Entrée</kbd> ouvrir</span>
+            <span class="ml-auto"><kbd class="border border-gray-300 dark:border-gray-600 rounded px-1">Ctrl K</kbd> partout</span>
+        </div>
+    </div>
+</div>
+
+<script>
+    /* ================= RECHERCHE GLOBALE ================= */
+    let _gsTimer = null, _gsItems = [], _gsIdx = -1, _gsReq = 0;
+
+    function openGlobalSearch() {
+        const m = document.getElementById('search-modal');
+        if (!m) return;
+        m.classList.remove('hidden');
+        const inp = document.getElementById('gs-input');
+        inp.value = '';
+        _gsItems = []; _gsIdx = -1;
+        _gsHint();
+        setTimeout(() => inp.focus(), 60);
+    }
+    function closeGlobalSearch() {
+        document.getElementById('search-modal')?.classList.add('hidden');
+    }
+    function _gsHint() {
+        document.getElementById('gs-results').innerHTML =
+            '<p class="p-6 text-sm text-gray-400 text-center">Tapez au moins 2 caractères : patient, produit, examen…</p>';
+    }
+    function _gsEsc(s) {
+        const d = document.createElement('div');
+        d.textContent = s == null ? '' : String(s);
+        return d.innerHTML;
+    }
+    function _gsMark(txt, q) {
+        let esc = _gsEsc(txt);
+        if (!q) return esc;
+        const rx = new RegExp('(' + q.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + ')', 'ig');
+        return esc.replace(rx, '<mark class="bg-amber-200 dark:bg-amber-500/40 text-inherit rounded px-0.5">$1</mark>');
+    }
+    function _gsRender(results, q) {
+        const box = document.getElementById('gs-results');
+        _gsItems = results; _gsIdx = results.length ? 0 : -1;
+        if (!results.length) {
+            box.innerHTML =
+                '<div class="p-8 text-center">' +
+                '<div class="w-14 h-14 mx-auto mb-3 rounded-2xl bg-gray-100 dark:bg-gray-800 flex items-center justify-center animate-pulse">' +
+                '<i data-lucide="search-x" class="w-7 h-7 text-gray-400"></i></div>' +
+                '<p class="text-sm font-semibold text-gray-500 dark:text-gray-300">Aucun résultat pour « ' + _gsEsc(q) + ' »</p>' +
+                '<p class="text-xs text-gray-400 mt-1">Essayez un nom, un téléphone, un produit ou un examen.</p></div>';
+            lucide.createIcons();
+            return;
+        }
+        let html = '', lastCat = null;
+        results.forEach((r, i) => {
+            if (r.cat !== lastCat) {
+                lastCat = r.cat;
+                html += '<p class="px-4 pt-3 pb-1 text-[10px] font-bold uppercase tracking-wider text-gray-400">' + _gsEsc(r.cat) + '</p>';
+            }
+            html += '<a href="' + r.url + '" data-idx="' + i + '" class="gs-item flex items-center gap-3 px-4 py-2.5 hover:bg-gray-50 dark:hover:bg-gray-800/60 transition ' + (i === _gsIdx ? 'bg-brand-50 dark:bg-brand-950/40' : '') + '">' +
+                '<span class="w-9 h-9 rounded-xl bg-brand-100 dark:bg-brand-950/60 text-brand-600 dark:text-brand-400 flex items-center justify-center shrink-0"><i data-lucide="' + r.icon + '" class="w-4 h-4"></i></span>' +
+                '<span class="min-w-0"><span class="block text-sm font-semibold truncate">' + _gsMark(r.label, q) + '</span>' +
+                (r.sub ? '<span class="block text-xs text-gray-400 truncate">' + _gsMark(r.sub, q) + '</span>' : '') +
+                '</span></a>';
+        });
+        box.innerHTML = html;
+        lucide.createIcons();
+    }
+    function _gsMove(dir) {
+        if (!_gsItems.length) return;
+        _gsIdx = (_gsIdx + dir + _gsItems.length) % _gsItems.length;
+        document.querySelectorAll('.gs-item').forEach((el, i) => {
+            el.classList.toggle('bg-brand-50', i === _gsIdx);
+            el.classList.toggle('dark:bg-brand-950/40', i === _gsIdx);
+            if (i === _gsIdx) el.scrollIntoView({ block: 'nearest' });
+        });
+    }
+    document.getElementById('gs-input').addEventListener('input', function () {
+        const q = this.value.trim();
+        clearTimeout(_gsTimer);
+        if (q.length < 2) { _gsHint(); _gsItems = []; _gsIdx = -1; return; }
+        _gsTimer = setTimeout(async () => {
+            const req = ++_gsReq;
+            try {
+                const resp = await fetch("{% url 'global_search' %}?q=" + encodeURIComponent(q),
+                    { headers: { 'X-Requested-With': 'XMLHttpRequest' } });
+                const data = await resp.json();
+                if (req === _gsReq) _gsRender(data.results || [], q);
+            } catch (e) {}
+        }, 250);
+    });
+    document.addEventListener('keydown', function (e) {
+        const modal = document.getElementById('search-modal');
+        if ((e.ctrlKey || e.metaKey) && ['k', 'K', 'f', 'F'].includes(e.key)) {
+            if (modal) { e.preventDefault(); openGlobalSearch(); }
+            return;
+        }
+        if (!modal || modal.classList.contains('hidden')) return;
+        if (e.key === 'Escape') { closeGlobalSearch(); return; }
+        if (e.key === 'ArrowDown') { e.preventDefault(); _gsMove(1); }
+        else if (e.key === 'ArrowUp') { e.preventDefault(); _gsMove(-1); }
+        else if (e.key === 'Enter') {
+            e.preventDefault();
+            if (_gsIdx >= 0 && _gsItems[_gsIdx]) location.href = _gsItems[_gsIdx].url;
+        }
+    });
+</script>
+{% endif %}
+
+{% block extra_js %}{% endblock %}
+</body>
+</html>

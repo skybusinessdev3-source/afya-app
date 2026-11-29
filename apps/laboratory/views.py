@@ -11,7 +11,7 @@ from django.views.decorators.http import require_POST
 from apps.audit.models import AuditLog
 from apps.audit.utils import log_event
 from apps.core.utils import can_backdate, parse_operation_date
-from apps.finance.models import Invoice, Payment, ratio_paye
+from apps.finance.models import Invoice, Payment, ratio_paye, get_current_rate
 from apps.finance.views import _creance_info
 from apps.patients.models import Patient
 from apps.reports.services import _ratio_part, _entreprise_solidaire
@@ -120,6 +120,7 @@ def lab_page(request):
         'page_title': 'Laboratoire',
         'month_label': today.strftime('%B %Y'),
         'today': today,
+        'taux': get_current_rate(),
         'can_backdate': can_backdate(request.user),
         'exams': LabExam.objects.filter(is_active=True),
         'groups': groups,

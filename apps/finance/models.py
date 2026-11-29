@@ -9,7 +9,7 @@ from apps.accounts.models import User
 from apps.settings_app.models import ExchangeRate, Staff
 from apps.patients.models import Patient
 
-DEFAULT_RATE = Decimal('2250')  # taux de secours si aucun taux configuré (1$ = 2250 FC)
+DEFAULT_RATE = Decimal('2300')  # taux de secours si aucun taux configuré (1$ = 2300 FC)
 
 
 def get_current_rate() -> Decimal:
